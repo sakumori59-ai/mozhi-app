@@ -78,6 +78,27 @@ enum VideoFrameCaptureResult {
     }
 }
 
+/// Result of one「听听在说什么」attempt: captured web audio
+/// transcribed on-device. `text == nil` always carries the honest
+/// layer that stopped (no video / DRM / CORS / decode / engine).
+struct BrowserTranscriptResult {
+    let text: String?
+    let status: String
+    /// Which slice of the video was transcribed, e.g.
+    /// "最近约 30 秒（00:12–00:42）".
+    let windowText: String
+    let engine: String?
+}
+
+/// Raw captured audio window handed to TranscribeService.
+struct BrowserAudioCapture {
+    let data: Data
+    /// hls-ts / hls-fmp4 / mp4 / m4s / m4a / aac / mp3
+    let format: String
+    let windowText: String
+    let truncated: Bool
+}
+
 /// A readable snapshot of the current page, fed to the local 莫栀
 /// so she can react to what iuL is looking at (co-browsing).
 /// Video frames are included only by `extractMediaSnapshot()`;
@@ -103,6 +124,11 @@ struct BrowserSnapshot {
     /// Human-readable frame result, including tainted-canvas and
     /// no-video reasons.
     let videoFrameStatus: String
+    /// Latest on-device transcript of the video's audio, when
+    /// iuL asked her to listen. Nil until then or on failure.
+    let transcript: String?
+    /// Transcript status/window note, honest on failure.
+    let transcriptStatus: String
 
     /// Compact text form for the chat engine. The frame itself is
     /// intentionally not base64-encoded into a text prompt; it is
@@ -112,6 +138,7 @@ struct BrowserSnapshot {
         let captionText = captions.isEmpty ? "无" : captions.joined(separator: " / ")
         let danmakuText = danmaku.isEmpty ? "无" : danmaku.joined(separator: " / ")
         let levelText = audioLevel.map { String(format: "%.3f", $0) } ?? "测不到"
+        let transcriptText = transcript ?? "无（\(transcriptStatus)）"
         return """
         [浏览器页面]
         标题：\(title)
@@ -121,6 +148,7 @@ struct BrowserSnapshot {
         可见弹幕：\(danmakuText)
         声音：\(audioState.displayText)（电平 \(levelText)；\(audioNote)）
         视频画面：\(videoFrameStatus)
+        声音转写：\(transcriptText)
         """
     }
 }
@@ -150,6 +178,11 @@ protocol BrowserTooling: AnyObject {
     func audioLevel() async -> Double?
     func audioStatus() async -> BrowserAudioStatus
     func mediaStatus() async -> BrowserMediaStatus
+    /// Captures roughly the last 30 seconds of the primary
+    /// video's audio (HLS segments / progressive range / DASH
+    /// segments, 8 MB cap) and transcribes it on-device.
+    /// Every failure layer reports its own honest reason.
+    func transcribeCurrentVideo() async -> BrowserTranscriptResult
     func scroll(by dy: CGFloat) async
     /// Clicks the first visible element whose text contains
     /// `text`. Returns false when iuL declines the confirmation
@@ -175,6 +208,10 @@ final class BrowserTool: NSObject, ObservableObject, BrowserTooling {
     /// RMS above this is treated as audible rather than room
     /// silence or a momentary gap between syllables.
     static let audibleRMSThreshold = 0.008
+    /// Transcription window: roughly the last 30 seconds of
+    /// audio, at most 8 MB of captured bytes per attempt.
+    static let transcribeWindowSeconds = 30
+    static let transcribeMaxBytes = 8 * 1024 * 1024
 
     let webView: WKWebView
 
@@ -187,6 +224,11 @@ final class BrowserTool: NSObject, ObservableObject, BrowserTooling {
     /// Set while clickText waits for iuL's confirmation; the view
     /// presents a confirmation dialog bound to this value.
     @Published private(set) var pendingClickText: String?
+    /// Latest transcript + its honest status, folded into every
+    /// snapshot so the engine hears what iuL asked her to hear.
+    @Published private(set) var lastTranscript: String?
+    @Published private(set) var lastTranscriptStatus: String = "还没听过这页的声音"
+    @Published private(set) var isTranscribing = false
 
     private var cancellables = Set<AnyCancellable>()
     private var clickContinuation: CheckedContinuation<Bool, Never>?
@@ -349,7 +391,9 @@ final class BrowserTool: NSObject, ObservableObject, BrowserTooling {
             audioState: audio.state,
             audioNote: audio.note,
             videoFrame: frameResult?.image,
-            videoFrameStatus: frameResult?.statusText ?? "未抓帧（点「看看画面」时才抓）")
+            videoFrameStatus: frameResult?.statusText ?? "未抓帧（点「看看画面」时才抓）",
+            transcript: lastTranscript,
+            transcriptStatus: lastTranscriptStatus)
         guard let obj = await evaluateJSON(js) else { return fallback }
         let links = (obj["links"] as? [[String: String]] ?? []).compactMap { item in
             item["href"].map { BrowserLink(text: item["text"] ?? "", href: $0) }
@@ -366,7 +410,9 @@ final class BrowserTool: NSObject, ObservableObject, BrowserTooling {
             audioState: audio.state,
             audioNote: audio.note,
             videoFrame: frameResult?.image,
-            videoFrameStatus: frameResult?.statusText ?? "未抓帧（点「看看画面」时才抓）")
+            videoFrameStatus: frameResult?.statusText ?? "未抓帧（点「看看画面」时才抓）",
+            transcript: lastTranscript,
+            transcriptStatus: lastTranscriptStatus)
     }
 
     // MARK: - Video frame, captions, and audio state
@@ -696,6 +742,345 @@ final class BrowserTool: NSObject, ObservableObject, BrowserTooling {
             level: (obj["level"] as? NSNumber)?.doubleValue,
             state: state,
             note: obj["note"] as? String ?? "")
+    }
+
+    // MARK: - True transcription (capture audio -> on-device whisper)
+
+    ///「听听在说什么」: capture ~30 s of the primary video's
+    /// audio in the page, decode and transcribe on-device.
+    /// Degradation matrix, each layer honest: no video / DRM /
+    /// CORS-blocked fetch / oversized stream / undecodable bytes
+    /// / no whisper model (system fallback) / silent segment.
+    func transcribeCurrentVideo() async -> BrowserTranscriptResult {
+        guard !isTranscribing else {
+            return BrowserTranscriptResult(
+                text: lastTranscript, status: "正在听，稍等一下",
+                windowText: "", engine: nil)
+        }
+        isTranscribing = true
+        defer { isTranscribing = false }
+
+        let capture: BrowserAudioCapture
+        switch await captureAudioWindow() {
+        case .failure(let reason):
+            lastTranscriptStatus = reason
+            return BrowserTranscriptResult(
+                text: nil, status: reason, windowText: "", engine: nil)
+        case .success(let value):
+            capture = value
+        }
+        let outcome = await TranscribeService.shared.transcribeAudio(
+            data: capture.data, format: capture.format)
+        if let text = outcome.text {
+            lastTranscript = text
+            let truncNote = capture.truncated ? "（音频超上限，只转了前一部分）" : ""
+            lastTranscriptStatus = "\(capture.windowText)\(truncNote) · \(outcome.engine ?? "")"
+            return BrowserTranscriptResult(
+                text: text, status: lastTranscriptStatus,
+                windowText: capture.windowText, engine: outcome.engine)
+        }
+        lastTranscriptStatus = outcome.note
+        return BrowserTranscriptResult(
+            text: nil, status: outcome.note,
+            windowText: capture.windowText, engine: nil)
+    }
+
+    private enum AudioCaptureOutcome {
+        case success(BrowserAudioCapture)
+        case failure(String)
+    }
+
+    /// JS audio capture. Pure HLS helpers sit between the
+    /// MOZHI-HLS-TEST markers so they can be unit-tested under
+    /// node with a fake DOM/fetch. Fetch runs in the page's own
+    /// origin context: same-origin and CORS-enabled CDNs work;
+    /// a CORS rejection is reported, never bypassed. Only the
+    /// currently playing page's audio is touched, one window at
+    /// a time, capped at `transcribeMaxBytes`.
+    private func captureAudioWindow() async -> AudioCaptureOutcome {
+        let js = """
+        return await (async function() {
+          \(primaryVideoJS)
+          function fail(status, message) {
+            return JSON.stringify({status: status, message: message});
+          }
+          var MAXBYTES = \(Self.transcribeMaxBytes);
+          var WINDOW = \(Self.transcribeWindowSeconds);
+          function fmtTime(sec) {
+            sec = Math.max(0, Math.floor(sec || 0));
+            var m = Math.floor(sec / 60), s = sec % 60;
+            return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+          }
+          // MOZHI-HLS-TEST-BEGIN
+          function mozhiAbs(url, base) {
+            try { return new URL(url, base).href; } catch (e) { return url; }
+          }
+          function mozhiParseMaster(text, base) {
+            var lines = String(text || '').split(/\\r?\\n/);
+            var audioURI = null, variants = [];
+            for (var i = 0; i < lines.length; i++) {
+              var line = lines[i].trim();
+              if (line.indexOf('#EXT-X-MEDIA:') === 0 && /TYPE=AUDIO/i.test(line)) {
+                var m = line.match(/URI="([^"]+)"/i);
+                if (m) audioURI = mozhiAbs(m[1], base);
+              } else if (line.indexOf('#EXT-X-STREAM-INF:') === 0) {
+                var bw = 0, codecs = '';
+                var bm = line.match(/BANDWIDTH=(\\d+)/i);
+                if (bm) bw = parseInt(bm[1], 10) || 0;
+                var cm = line.match(/CODECS="([^"]+)"/i);
+                if (cm) codecs = cm[1].toLowerCase();
+                for (var j = i + 1; j < lines.length; j++) {
+                  var next = lines[j].trim();
+                  if (next && next.charAt(0) !== '#') {
+                    variants.push({uri: mozhiAbs(next, base), bandwidth: bw, codecs: codecs});
+                    break;
+                  }
+                }
+              }
+            }
+            return {audioURI: audioURI, variants: variants};
+          }
+          function mozhiPickVariant(master) {
+            if (master.audioURI) return master.audioURI;
+            if (!master.variants.length) return null;
+            var withAudio = master.variants.filter(function(v) {
+              return v.codecs.indexOf('mp4a') >= 0 || v.codecs.indexOf('aac') >= 0 || v.codecs === '';
+            });
+            var pool = withAudio.length ? withAudio : master.variants;
+            pool.sort(function(a, b) { return a.bandwidth - b.bandwidth; });
+            return pool[0].uri;
+          }
+          function mozhiParseMedia(text, base) {
+            var lines = String(text || '').split(/\\r?\\n/);
+            var segments = [], initURI = null, pendingDuration = null, isLive = true;
+            for (var i = 0; i < lines.length; i++) {
+              var line = lines[i].trim();
+              if (line.indexOf('#EXT-X-MAP:') === 0) {
+                var m = line.match(/URI="([^"]+)"/i);
+                if (m) initURI = mozhiAbs(m[1], base);
+              } else if (line.indexOf('#EXTINF:') === 0) {
+                pendingDuration = parseFloat(line.slice(8)) || 0;
+              } else if (line.indexOf('#EXT-X-ENDLIST') === 0) {
+                isLive = false;
+              } else if (line && line.charAt(0) !== '#') {
+                segments.push({uri: mozhiAbs(line, base), duration: pendingDuration || 0});
+                pendingDuration = null;
+              }
+            }
+            return {segments: segments, initURI: initURI, isLive: isLive};
+          }
+          function mozhiSelectWindow(media, currentTime, windowSeconds) {
+            var segs = media.segments;
+            if (!segs.length) return {segments: [], startTime: 0, endTime: 0};
+            var total = 0, starts = [];
+            for (var i = 0; i < segs.length; i++) { starts.push(total); total += segs[i].duration; }
+            var endTime, startTime;
+            if (!media.isLive && total > 0) {
+              endTime = Math.min(Math.max(currentTime || 0, 0), total);
+              if (endTime <= 0) endTime = total;
+              startTime = Math.max(0, endTime - windowSeconds);
+            } else {
+              endTime = total;
+              startTime = Math.max(0, total - windowSeconds);
+            }
+            var picked = [];
+            for (var j = 0; j < segs.length; j++) {
+              var segStart = starts[j], segEnd = segStart + segs[j].duration;
+              if (segEnd > startTime && segStart < endTime) picked.push(segs[j]);
+            }
+            if (!picked.length) picked = [segs[segs.length - 1]];
+            return {segments: picked, startTime: startTime, endTime: endTime};
+          }
+          function mozhiConcatBase64(chunks, maxBytes) {
+            var total = 0, truncated = false;
+            for (var i = 0; i < chunks.length; i++) {
+              if (total + chunks[i].length > maxBytes) { truncated = true; break; }
+              total += chunks[i].length;
+            }
+            if (total === 0) return {base64: '', bytes: 0, truncated: truncated};
+            var merged = new Uint8Array(total), offset = 0;
+            for (var j = 0; j < chunks.length; j++) {
+              if (offset + chunks[j].length > total) break;
+              merged.set(chunks[j], offset);
+              offset += chunks[j].length;
+            }
+            var binary = '', CHUNK = 0x8000;
+            for (var k = 0; k < merged.length; k += CHUNK) {
+              binary += String.fromCharCode.apply(null, merged.subarray(k, k + CHUNK));
+            }
+            return {base64: btoa(binary), bytes: total, truncated: truncated};
+          }
+          // MOZHI-HLS-TEST-END
+
+          var video = mozhiPrimaryVideo();
+          if (!video) return fail('no-video', '这页没有能抓音频的视频');
+          if (video.mediaKeys) return fail('drm', '这站是加密播放（DRM），抓不到音频流');
+          var currentTime = video.currentTime || 0;
+          var duration = isFinite(video.duration) ? video.duration : 0;
+
+          var candidates = [];
+          function addCand(u) { if (u && candidates.indexOf(u) < 0) candidates.push(u); }
+          addCand(video.currentSrc);
+          addCand(video.src);
+          var sources = video.querySelectorAll('source');
+          for (var s = 0; s < sources.length; s++) addCand(sources[s].src);
+          try {
+            var entries = performance.getEntriesByType('resource');
+            for (var e = entries.length - 1; e >= 0; e--) {
+              var name = entries[e].name || '';
+              if (/\\.(m3u8|mpd|m4s|mp4|m4a|aac|mp3)(\\?|$)/i.test(name)) addCand(name);
+            }
+          } catch (e) {}
+
+          async function fetchText(url) {
+            try {
+              var r = await fetch(url, {credentials: 'include'});
+              if (r.ok) return await r.text();
+            } catch (e) {}
+            var r2 = await fetch(url, {credentials: 'omit'});
+            if (!r2.ok) throw new Error('HTTP ' + r2.status);
+            return await r2.text();
+          }
+          async function fetchBytes(url, rangeHeader) {
+            var opts = {credentials: 'include'};
+            if (rangeHeader) opts.headers = {Range: rangeHeader};
+            try {
+              var r = await fetch(url, opts);
+              if (r.ok || r.status === 206) return {buf: new Uint8Array(await r.arrayBuffer()), status: r.status, headers: r.headers};
+            } catch (e) {}
+            opts.credentials = 'omit';
+            var r2 = await fetch(url, opts);
+            if (!r2.ok && r2.status !== 206) throw new Error('HTTP ' + r2.status);
+            return {buf: new Uint8Array(await r2.arrayBuffer()), status: r2.status, headers: r2.headers};
+          }
+          function okResult(base64, format, windowText, truncated) {
+            return JSON.stringify({status: 'ok', base64: base64, format: format, windowText: windowText, truncated: !!truncated});
+          }
+
+          // --- HLS path ---
+          var hlsCandidates = candidates.filter(function(u) { return /\\.m3u8(\\?|$)/i.test(u); });
+          var lastError = '';
+          for (var h = 0; h < hlsCandidates.length; h++) {
+            try {
+              var playlistURL = hlsCandidates[h];
+              var text = await fetchText(playlistURL);
+              var mediaURL = playlistURL;
+              if (text.indexOf('#EXT-X-STREAM-INF') >= 0) {
+                var picked = mozhiPickVariant(mozhiParseMaster(text, playlistURL));
+                if (!picked) { lastError = '播放列表里没有可用音轨'; continue; }
+                mediaURL = picked;
+                text = await fetchText(mediaURL);
+              }
+              var media = mozhiParseMedia(text, mediaURL);
+              var win = mozhiSelectWindow(media, currentTime, WINDOW);
+              if (!win.segments.length) { lastError = '播放列表里没有分片'; continue; }
+              var chunks = [];
+              if (media.initURI) {
+                var init = await fetchBytes(media.initURI);
+                chunks.push(init.buf);
+              }
+              for (var g = 0; g < win.segments.length; g++) {
+                var seg = await fetchBytes(win.segments[g].uri);
+                chunks.push(seg.buf);
+              }
+              var merged = mozhiConcatBase64(chunks, MAXBYTES);
+              if (!merged.bytes) { lastError = '音频分片超过 8MB 上限'; continue; }
+              var format = media.initURI ? 'hls-fmp4' : 'hls-ts';
+              var windowText = '最近约 ' + Math.round(win.endTime - win.startTime) + ' 秒（' + fmtTime(win.startTime) + '–' + fmtTime(win.endTime) + '）';
+              return okResult(merged.base64, format, windowText, merged.truncated);
+            } catch (e) {
+              lastError = String((e && e.message) || e || '抓取失败');
+            }
+          }
+
+          // --- DASH / m4s segment path (e.g. Bilibili MSE) ---
+          var m4sCandidates = candidates.filter(function(u) { return /\\.m4s(\\?|$)/i.test(u); });
+          if (m4sCandidates.length) {
+            try {
+              var audioFirst = m4sCandidates.filter(function(u) { return /audio/i.test(u); });
+              var target = (audioFirst.length ? audioFirst : m4sCandidates)[0];
+              var head = await fetchBytes(target, 'bytes=0-0');
+              var range = head.headers.get('Content-Range') || '';
+              var totalMatch = range.match(/\\/(\\d+)$/);
+              var totalBytes = totalMatch ? parseInt(totalMatch[1], 10) : 0;
+              var initChunk = await fetchBytes(target, 'bytes=0-262143');
+              var chunks2 = [initChunk.buf];
+              var winStart = Math.max(0, currentTime - WINDOW);
+              if (totalBytes > 0 && duration > 0) {
+                var bytesPerSec = totalBytes / duration;
+                var from = Math.max(262144, Math.floor(winStart * bytesPerSec));
+                var to = Math.min(totalBytes - 1, Math.floor(currentTime * bytesPerSec));
+                if (to > from) {
+                  var body = await fetchBytes(target, 'bytes=' + from + '-' + to);
+                  chunks2.push(body.buf);
+                }
+              }
+              var merged2 = mozhiConcatBase64(chunks2, MAXBYTES);
+              if (merged2.bytes > 262144) {
+                return okResult(merged2.base64, 'm4s', '最近约 ' + WINDOW + ' 秒（' + fmtTime(winStart) + '–' + fmtTime(currentTime) + '）', merged2.truncated);
+              }
+              lastError = '这站的音频分片拼不出完整窗口';
+            } catch (e) {
+              lastError = String((e && e.message) || e || '分片抓取失败');
+            }
+          }
+
+          // --- Progressive mp4/m4a/aac/mp3 path ---
+          var progressive = candidates.filter(function(u) { return /\\.(mp4|m4a|aac|mp3)(\\?|$)/i.test(u); });
+          for (var p = 0; p < progressive.length; p++) {
+            try {
+              var url = progressive[p];
+              var ext = (url.match(/\\.(mp4|m4a|aac|mp3)/i) || [])[1].toLowerCase();
+              var probe = await fetchBytes(url, 'bytes=0-0');
+              var cr = probe.headers.get('Content-Range') || '';
+              var tm = cr.match(/\\/(\\d+)$/);
+              var total = tm ? parseInt(tm[1], 10) : 0;
+              if (total > 0 && total <= MAXBYTES) {
+                var whole = await fetchBytes(url);
+                var mw = mozhiConcatBase64([whole.buf], MAXBYTES);
+                return okResult(mw.base64, ext, '整段音频（' + fmtTime(0) + '–' + fmtTime(duration) + '）', mw.truncated);
+              }
+              if (total > 0 && duration > 0) {
+                var bps = total / duration;
+                var wStart = Math.max(0, currentTime - WINDOW);
+                var fromB = Math.floor(wStart * bps);
+                var toB = Math.min(total - 1, Math.floor(currentTime * bps));
+                var part = await fetchBytes(url, 'bytes=' + fromB + '-' + toB);
+                if (part.status === 200 && part.buf.length > MAXBYTES) {
+                  lastError = '这站不支持分段抓取，整段音频太大';
+                  continue;
+                }
+                var mp = mozhiConcatBase64([part.buf], MAXBYTES);
+                if (mp.bytes) {
+                  return okResult(mp.base64, ext, '最近约 ' + WINDOW + ' 秒（' + fmtTime(wStart) + '–' + fmtTime(currentTime) + '）', mp.truncated);
+                }
+              }
+              lastError = '这站的音频地址抓不到可用字节段';
+            } catch (e) {
+              lastError = String((e && e.message) || e || '抓取失败');
+            }
+          }
+
+          if (!hlsCandidates.length && !m4sCandidates.length && !progressive.length) {
+            return fail('no-stream', '这页没找到能抓的音频流（播放器可能用了加密或私有协议）');
+          }
+          return fail('cors', '这站抓不到音频流：' + (lastError || '跨域被挡') );
+        })();
+        """
+        guard let obj = await evaluateAsyncJSON(js) else {
+            return .failure("抓音频失败：页面没有返回结果")
+        }
+        guard obj["status"] as? String == "ok",
+              let base64 = obj["base64"] as? String,
+              let data = Data(base64Encoded: base64), !data.isEmpty
+        else {
+            return .failure(obj["message"] as? String ?? "抓音频失败")
+        }
+        return .success(BrowserAudioCapture(
+            data: data,
+            format: obj["format"] as? String ?? "mp4",
+            windowText: obj["windowText"] as? String ?? "最近约 30 秒",
+            truncated: obj["truncated"] as? Bool ?? false))
     }
 
     func scroll(by dy: CGFloat) async {
