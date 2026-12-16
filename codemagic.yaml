@@ -148,14 +148,29 @@ workflows:
   # 7 days (free-team limit); re-run this workflow to re-sign
   # and reinstall over the old app (data is preserved).
   #
-  # Xcode GUI login step (added 2026-12-16): two Apple IDs
-  # were rejected by GSA with -23782 on this real Mac even
-  # though anisette V3 was OK - Apple appears to require the
-  # account to have signed in on a Mac (GUI) at least once.
-  # The "Xcode GUI account login" step therefore drives
-  # Xcode Settings -> Accounts via System Events before the
-  # altsign auth step, then re-runs `altsign-cli list` to
-  # test whether the GUI sign-in cleared the GSA block.
+  # -23782 root cause (found 2026-12-16): the anisette V3
+  # provider (mac-ani.jkcoxson.com) self-reports macOS
+  # 10.12.6 in its client_info, below Apple's 10.13 floor,
+  # so GSA rejects the SRP sign-in with -23782. It is not
+  # an account flag. Primary fix: the Build altsign-cli
+  # step patches remote_anisette.mm right after clone so
+  # the fetched client_info OS segment is rewritten to
+  # 26.6;25F84 (SideStore-validated; AltStore 2.3.4 fixed
+  # the same error) before provisioning and before
+  # deviceDescription (the SRP X-MMe-Client-Info header)
+  # is built. Patch failure aborts the build with a
+  # PATCH_CLASS line.
+  #
+  # Step order: Authenticate runs first and writes
+  # build/auth-class.txt. The Xcode GUI login step below
+  # is only a fallback for Mac-block classes
+  # (-23782/-23783); for every other class it exits 0
+  # immediately. (Codemagic runners have no GUI session,
+  # so the fallback is expected to fail preflight; it is
+  # kept classified and time-capped.) The GUI step drives
+  # Xcode Settings -> Accounts via System Events, then
+  # re-runs `altsign-cli list` to test whether the GUI
+  # sign-in cleared the GSA block.
   # Credentials reach AppleScript only through the process
   # environment (`system attribute`), are pasted via the
   # clipboard (cleared immediately), and never appear in
@@ -196,6 +211,10 @@ workflows:
           [ "$missing" -eq 0 ] || exit 1
           echo "signing env vars present (values not printed)"
           sw_vers
+          echo "anisette provider client_info (public strings, no secrets):"
+          curl -s --max-time 15 "${ALTSIGN_ANISETTE_SERVER:-https://mac-ani.jkcoxson.com}/v3/client_info" || echo "provider client_info fetch failed"
+          echo
+          echo "NOTE: client_info above is the server original; altsign-cli is patched at build time to report Mac OS X;26.6;25F84"
       - name: Install XcodeGen and OpenSSL
         script: brew install xcodegen openssl@3
       - name: Build altsign-cli
@@ -203,12 +222,156 @@ workflows:
           set -euo pipefail
           rm -rf .altsign-cli
           git clone --depth 1 "$ALTSIGN_REPO" .altsign-cli
+          # PATCH: rewrite the anisette client_info OS segment
+          # to 26.6;25F84. The provider self-reports macOS
+          # 10.12.6, below Apple's 10.13 floor, which makes
+          # GSA reject SRP sign-in with -23782. The patch
+          # lands in remote_anisette.mm fetchWithError: right
+          # after the server client_info is validated, so
+          # provisioning requests, the cached-identity
+          # comparison, and deviceDescription (SRP
+          # X-MMe-Client-Info) all carry the new version and
+          # any stale unpatched identity is re-provisioned.
+          # Any patch failure aborts with a PATCH_CLASS line.
+          cat > patch-client-info.pl <<'PATCH_PL_EOF'
+          use strict;
+          use warnings;
+          my $f = $ARGV[0] or die "usage: patch-client-info.pl FILE\n";
+          open my $fh, '<', $f or die "open $f: $!";
+          local $/;
+          my $src = <$fh>;
+          close $fh;
+          my $anchor = q~        *error = AnisetteError(@"Anisette v3 server must supply client_info and user_agent."); return nil;
+              }
+          ~;
+          die "anchor not found in $f\n" unless index($src, $anchor) >= 0;
+          die "already patched\n" if index($src, 'ALTSIGN_CLIENT_INFO_PATCH') >= 0;
+          my $patch = $anchor . <<'OBJC';
+              // ALTSIGN_CLIENT_INFO_PATCH (2026-12-16): the anisette
+              // server self-reports macOS 10.12.6 in client_info; GSA
+              // rejects sign-in below the 10.13 floor with -23782 (not
+              // an account problem). Rewrite the OS version segment to
+              // 26.6;25F84 (SideStore-validated) right after fetching
+              // client_info, so provisioning requests, the cached
+              // identity comparison, and deviceDescription (the SRP
+              // X-MMe-Client-Info header) all carry the new version
+              // and any stale unpatched identity is re-provisioned.
+              {
+                  NSMutableDictionary *mutableInfo = [info mutableCopy];
+                  NSString *ci = mutableInfo[@"client_info"];
+                  NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"Mac OS X;[^;>]*;[^;>]*" options:0 error:nil];
+                  NSString *patched = [re stringByReplacingMatchesInString:ci options:0 range:NSMakeRange(0, ci.length) withTemplate:@"Mac OS X;26.6;25F84"];
+                  if (patched && ![patched isEqualToString:ci]) {
+                      mutableInfo[@"client_info"] = patched;
+                      info = mutableInfo;
+                      NSLog(@"[Anisette] client_info patched: %@", patched);
+                  } else {
+                      NSLog(@"[Anisette] client_info patch: no Mac OS X segment matched, leaving as-is: %@", ci);
+                  }
+              }
+          OBJC
+          my $count = ($src =~ s/\Q$anchor\E/$patch/);
+          die "substitution failed\n" unless $count == 1;
+          open my $out, '>', $f or die "write $f: $!";
+          print $out $src;
+          close $out;
+          print "client_info patch applied to $f\n";
+          PATCH_PL_EOF
+          if ! perl patch-client-info.pl .altsign-cli/remote_anisette.mm; then
+            echo "PATCH_CLASS: client-info-patch-failed (perl patch script error; see lines above)"
+            exit 1
+          fi
+          if ! grep -q "ALTSIGN_CLIENT_INFO_PATCH" .altsign-cli/remote_anisette.mm; then
+            echo "PATCH_CLASS: client-info-patch-failed (marker missing after patch)"
+            exit 1
+          fi
+          echo "PATCH_CLASS: client-info-patch-applied"
+          echo "patched client_info version segment: $(grep -o 'Mac OS X;26.6;25F84' .altsign-cli/remote_anisette.mm | head -1)"
           cd .altsign-cli && ./build.sh
           test -x ./altsign-cli
           ./altsign-cli --help | head -20
+      - name: Authenticate with Apple ID (early, 2FA code is time-sensitive)
+        script: |
+          set -u
+          cd .altsign-cli
+          # Password first line, 2FA code second line; both on
+          # stdin, never argv. Extra line is ignored when
+          # Apple does not challenge for 2FA.
+          if [ -n "${TWO_FACTOR_CODE:-}" ]; then
+            printf '%s\n%s\n' "$APPLE_PASSWORD" "$TWO_FACTOR_CODE" > .auth-input
+          else
+            printf '%s\n' "$APPLE_PASSWORD" > .auth-input
+          fi
+          set +e
+          ./altsign-cli list --apple-id "$APPLE_ID" < .auth-input > ../build-auth.log 2>&1
+          rc=$?
+          set -e
+          rm -f .auth-input
+          cd ..
+          echo "altsign list exit code: $rc"
+          # Classify GSA outcomes without echoing credentials.
+          if grep -q -- "-23783" build-auth.log; then
+            echo "GSA_CLASS: -23783 account still requires a Mac sign-in (cloud Mac did not clear it)"
+          elif grep -q -- "-23782" build-auth.log; then
+            echo "GSA_CLASS: -23782 GSA rejected the sign-in identity"
+          elif grep -qiE "two.factor|verification code|2FA" build-auth.log; then
+            echo "GSA_CLASS: 2FA required or code rejected - set a fresh TWO_FACTOR_CODE and re-run"
+          elif grep -q "503" build-auth.log; then
+            echo "GSA_CLASS: 503 Apple edge/rate limit - wait 20-30 min, do not retry in a loop"
+          elif [ "$rc" -eq 0 ]; then
+            echo "GSA_CLASS: authenticated"
+          else
+            echo "GSA_CLASS: other failure (see build-auth.log artifact)"
+          fi
+          tail -30 build-auth.log
+          mkdir -p build
+          if grep -q -- "-23783" build-auth.log || grep -q -- "-23782" build-auth.log; then
+            echo "mac-block" > build/auth-class.txt
+          elif grep -qiE "two.factor|verification code|2FA" build-auth.log; then
+            echo "2fa" > build/auth-class.txt
+          elif grep -q "503" build-auth.log; then
+            echo "503" > build/auth-class.txt
+          elif [ "$rc" -eq 0 ]; then
+            echo "authenticated" > build/auth-class.txt
+          else
+            echo "other" > build/auth-class.txt
+          fi
+          echo "AUTH_CLASS: $(cat build/auth-class.txt)"
+          # Patch verification: the patched binary logs the
+          # rewritten client_info when it fetches anisette data.
+          grep -o "client_info patched: .*" build-auth.log | head -1 || echo "client_info patch line not found in auth log (check PATCH_CLASS in Build step)"
+          # Mac-block falls through to the GUI fallback step below;
+          # every other failure stops here (GUI cannot fix 2FA/503).
+          case "$(cat build/auth-class.txt)" in
+            authenticated|mac-block) exit 0 ;;
+            *) exit 1 ;;
+          esac
       - name: Xcode GUI account login (clear GSA Mac sign-in block)
         script: |
           set -u
+          AUTH_CLASS="$(cat build/auth-class.txt 2>/dev/null || echo unknown)"
+          echo "early auth class: $AUTH_CLASS"
+          # GUI login is only a fallback for Mac-block classes
+          # (-23782/-23783). Every other class skips with exit 0;
+          # the Authenticate step already failed the build for
+          # 2fa/503/other, so this step is unreachable then.
+          case "$AUTH_CLASS" in
+            mac-block)
+              echo "early auth hit the Mac sign-in block; running GUI fallback"
+              ;;
+            authenticated)
+              echo "GUI_LOGIN_VERDICT: skipped (early auth already authenticated)"
+              exit 0
+              ;;
+            2fa|503|other)
+              echo "GUI_LOGIN_VERDICT: skipped (auth class $AUTH_CLASS is not a Mac sign-in block)"
+              exit 0
+              ;;
+            *)
+              echo "GUI_LOGIN_VERDICT: auth class unknown ($AUTH_CLASS); refusing to guess"
+              exit 1
+              ;;
+          esac
           mkdir -p build/gui-login
           export GUI_SHOT_DIR="$PWD/build/gui-login"
           LOG=build-gui-login.log
@@ -725,41 +888,6 @@ workflows:
             echo "GUI_LOGIN_VERDICT: gui-failed ($gui_class; see failure.png + build-gui-login.log)"
           fi
           exit 1
-      - name: Authenticate with Apple ID (early, 2FA code is time-sensitive)
-        script: |
-          set -u
-          cd .altsign-cli
-          # Password first line, 2FA code second line; both on
-          # stdin, never argv. Extra line is ignored when
-          # Apple does not challenge for 2FA.
-          if [ -n "${TWO_FACTOR_CODE:-}" ]; then
-            printf '%s\n%s\n' "$APPLE_PASSWORD" "$TWO_FACTOR_CODE" > .auth-input
-          else
-            printf '%s\n' "$APPLE_PASSWORD" > .auth-input
-          fi
-          set +e
-          ./altsign-cli list --apple-id "$APPLE_ID" < .auth-input > ../build-auth.log 2>&1
-          rc=$?
-          set -e
-          rm -f .auth-input
-          cd ..
-          echo "altsign list exit code: $rc"
-          # Classify GSA outcomes without echoing credentials.
-          if grep -q -- "-23783" build-auth.log; then
-            echo "GSA_CLASS: -23783 account still requires a Mac sign-in (cloud Mac did not clear it)"
-          elif grep -q -- "-23782" build-auth.log; then
-            echo "GSA_CLASS: -23782 GSA rejected the sign-in identity"
-          elif grep -qiE "two.factor|verification code|2FA" build-auth.log; then
-            echo "GSA_CLASS: 2FA required or code rejected - set a fresh TWO_FACTOR_CODE and re-run"
-          elif grep -q "503" build-auth.log; then
-            echo "GSA_CLASS: 503 Apple edge/rate limit - wait 20-30 min, do not retry in a loop"
-          elif [ "$rc" -eq 0 ]; then
-            echo "GSA_CLASS: authenticated"
-          else
-            echo "GSA_CLASS: other failure (see build-auth.log artifact)"
-          fi
-          tail -30 build-auth.log
-          [ "$rc" -eq 0 ]
       - name: Download llama/whisper XCFrameworks
         script: *download_xcframeworks
       - name: Generate Xcode project
@@ -782,24 +910,35 @@ workflows:
         script: |
           set -u
           cd .altsign-cli
+          # Session from the Authenticate step is reused; stdin is
+          # only a fallback if sign re-prompts (password line 1,
+          # 2FA code line 2, never argv).
+          if [ -n "${TWO_FACTOR_CODE:-}" ]; then
+            printf '%s\n%s\n' "$APPLE_PASSWORD" "$TWO_FACTOR_CODE" > .auth-input
+          else
+            printf '%s\n' "$APPLE_PASSWORD" > .auth-input
+          fi
           set +e
           if [ -n "${APPLE_TEAM_ID:-}" ]; then
             ./altsign-cli sign --team-id "$APPLE_TEAM_ID" \
               --udid "$DEVICE_UDID" \
               --ipa ../build/MozhiApp-unsigned.ipa \
-              --output ../build/MozhiApp-signed.ipa > ../build-sign.log 2>&1
+              --output ../build/MozhiApp-signed.ipa < .auth-input > ../build-sign.log 2>&1
           else
             ./altsign-cli sign \
               --udid "$DEVICE_UDID" \
               --ipa ../build/MozhiApp-unsigned.ipa \
-              --output ../build/MozhiApp-signed.ipa > ../build-sign.log 2>&1
+              --output ../build/MozhiApp-signed.ipa < .auth-input > ../build-sign.log 2>&1
           fi
           rc=$?
           set -e
+          rm -f .auth-input
           cd ..
           echo "altsign sign exit code: $rc"
           if grep -q -- "-23783" build-sign.log; then
             echo "GSA_CLASS: -23783 account still requires a Mac sign-in"
+          elif grep -q -- "-23782" build-sign.log; then
+            echo "GSA_CLASS: -23782 GSA rejected the sign-in identity"
           elif grep -qiE "two.factor|verification code|2FA" build-sign.log; then
             echo "GSA_CLASS: 2FA required or code rejected - set a fresh TWO_FACTOR_CODE and re-run"
           elif grep -q "503" build-sign.log; then
@@ -827,6 +966,7 @@ workflows:
           cd ../.. && ls -lh build/MozhiApp-signed.ipa
     artifacts:
       - build/MozhiApp-signed.ipa
+      - patch-client-info.pl
       - build-auth.log
       - build-sign.log
       - build-gui-login.log
