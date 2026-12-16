@@ -13,12 +13,16 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     let createdAt: Date
     /// Relative path inside Documents for an image she drew into the chat.
     var imagePath: String?
+    /// Relative path inside Documents for a file she created
+    /// (e.g. "MozhiFiles/购物清单.md"); renders as a file card.
+    var filePath: String?
 
-    init(role: MessageRole, text: String, imagePath: String? = nil) {
+    init(role: MessageRole, text: String, imagePath: String? = nil, filePath: String? = nil) {
         self.id = UUID()
         self.role = role
         self.text = text
         self.createdAt = Date()
         self.imagePath = imagePath
+        self.filePath = filePath
     }
 }
