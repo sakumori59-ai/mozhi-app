@@ -1,42 +1,60 @@
 import SwiftUI
 
-/// Bottom input area: capsule text field, mic button (placeholder
-/// until on-device ASR is wired), draw button (opens the draw
-/// page), send button. Buttons sit within thumb reach per spec.
+/// Bottom input area: mic (real speech input, fills the draft,
+/// never auto-sends), quick draw (draws into the chat), browser
+/// (小电脑), capsule text field, send/stop button.
 struct ComposerView: View {
     @EnvironmentObject private var theme: DayNightTheme
     @Binding var draft: String
     let isGenerating: Bool
     let onSend: () -> Void
-    let onDrawTap: () -> Void
+    let onStop: () -> Void
+    let onQuickDraw: () -> Void
+    let onBrowserTap: () -> Void
 
-    @State private var micHintShown = false
+    @StateObject private var speechInput = SpeechInputService()
+    @State private var draftBeforeRecording = ""
 
     var body: some View {
         VStack(spacing: 6) {
-            if micHintShown {
-                Text("语音输入还在接线，先打字陪我。")
+            if speechInput.isRecording {
+                Text("在听……说完再点一下麦克风")
+                    .font(.footnote)
+                    .foregroundStyle(theme.secondaryText)
+            } else if let errorLine = speechInput.errorLine {
+                Text(errorLine)
                     .font(.footnote)
                     .foregroundStyle(theme.secondaryText)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 Button {
-                    micHintShown = true
+                    if !speechInput.isRecording {
+                        draftBeforeRecording = draft
+                    }
+                    speechInput.toggle()
                 } label: {
-                    Image(systemName: "mic")
+                    Image(systemName: speechInput.isRecording ? "mic.fill" : "mic")
                         .font(.system(size: 18))
-                        .foregroundStyle(theme.accent)
+                        .foregroundStyle(speechInput.isRecording ? .red : theme.accent)
                         .frame(width: 36, height: 36)
                 }
-                .accessibilityLabel("语音输入（待接线）")
+                .accessibilityLabel(speechInput.isRecording ? "停止语音输入" : "语音输入")
 
-                Button(action: onDrawTap) {
+                Button(action: onQuickDraw) {
                     Image(systemName: "paintbrush")
                         .font(.system(size: 18))
                         .foregroundStyle(theme.accent)
                         .frame(width: 36, height: 36)
                 }
-                .accessibilityLabel("画图")
+                .accessibilityLabel("让她画一张")
+
+                Button(action: onBrowserTap) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 18))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("小电脑浏览器")
 
                 TextField("和莫栀说话", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
@@ -45,20 +63,33 @@ struct ComposerView: View {
                     .background(theme.surface, in: Capsule())
                     .overlay(Capsule().stroke(theme.border, lineWidth: 1))
                     .submitLabel(.send)
-                    .onSubmit(onSend)
+                    .onSubmit { if !isGenerating { onSend() } }
 
-                Button(action: onSend) {
-                    Image(systemName: isGenerating ? "hourglass" : "arrow.up.circle.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(canSend ? theme.accent : theme.secondaryText)
+                if isGenerating {
+                    Button(action: onStop) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.red)
+                    }
+                    .accessibilityLabel("停止生成")
+                } else {
+                    Button(action: onSend) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(canSend ? theme.accent : theme.secondaryText)
+                    }
+                    .disabled(!canSend)
+                    .accessibilityLabel("发送")
                 }
-                .disabled(!canSend)
-                .accessibilityLabel("发送")
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(theme.background)
+        .onChange(of: speechInput.transcript) { _, transcript in
+            guard speechInput.isRecording || !transcript.isEmpty else { return }
+            draft = draftBeforeRecording + transcript
+        }
     }
 
     private var canSend: Bool {

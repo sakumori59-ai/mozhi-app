@@ -1,12 +1,13 @@
 import SwiftUI
+import UIKit
 
 /// Independent draw page (spec: 画图双入口之二). The parameter set
 /// mirrors Draw Things: prompt, negative, model, LoRA, steps, CFG,
-/// sampler, size, seed. Generation itself is a stub until the
-/// CoreML model pack lands; the page already round-trips its
-/// parameters so the wiring drops in without UI changes.
-/// In-chat drawing (entry one) will call the same DrawService.
+/// sampler, size, seed. Generation runs through DrawEngine
+/// (placeholder until the CoreML pack lands); the result previews
+/// here and can be sent into the chat.
 struct DrawView: View {
+    @EnvironmentObject private var chatStore: ChatStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var prompt = ""
@@ -20,6 +21,10 @@ struct DrawView: View {
     @State private var size = "512×768"
     @State private var seed = ""
     @State private var notice: String?
+    @State private var isGenerating = false
+    @State private var lastResult: DrawResult?
+
+    private let engine: DrawEngine = PlaceholderDrawEngine()
 
     var body: some View {
         NavigationStack {
@@ -70,7 +75,27 @@ struct DrawView: View {
                         .keyboardType(.numberPad)
                 }
                 Section {
-                    Button("画一张") { draw() }
+                    Button {
+                        draw()
+                    } label: {
+                        if isGenerating {
+                            HStack {
+                                ProgressView().controlSize(.small)
+                                Text("在画……")
+                            }
+                        } else {
+                            Text("画一张")
+                        }
+                    }
+                    .disabled(isGenerating || prompt.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                    if let lastResult {
+                        previewImage(path: lastResult.imagePath)
+                        Button("发到对话") {
+                            chatStore.addDrawnImage(lastResult, caption: lastResult.note)
+                            dismiss()
+                        }
+                    }
                     if let notice {
                         Text(notice)
                             .font(.footnote)
@@ -88,10 +113,44 @@ struct DrawView: View {
         }
     }
 
+    @ViewBuilder
+    private func previewImage(path: String) -> some View {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(path)
+        if let uiImage = UIImage(contentsOfFile: url.path) {
+            Image(uiImage: uiImage)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
     private func draw() {
-        // Stub: CoreML WAI+LoRA pack conversion is a separate cloud
-        // step (spec section 四.4). Parameters above are the final
-        // set the real DrawService will consume.
-        notice = "画图引擎还在云端转 CoreML 模型包，参数先记在这儿，包到了就能画。画好的图会直接发回对话。"
+        let parts = size.split(separator: "×").compactMap { Int($0) }
+        let params = DrawParams(
+            prompt: prompt,
+            negative: negative,
+            model: model,
+            lora: lora,
+            loraWeight: loraWeight,
+            steps: Int(steps),
+            cfg: cfg,
+            sampler: sampler,
+            width: parts.first ?? 512,
+            height: parts.last ?? 768,
+            seed: Int(seed))
+        isGenerating = true
+        notice = nil
+        Task {
+            defer { isGenerating = false }
+            do {
+                let result = try await engine.generate(params: params)
+                lastResult = result
+                notice = result.note
+            } catch {
+                notice = error.localizedDescription
+            }
+        }
     }
 }
