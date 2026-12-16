@@ -49,7 +49,7 @@ private init() {}
 
 func search(query: String) async -> [SearchResult] {
 let trimmed = query.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!trimmed.isEmpty else { return []}
+guard !trimmed.isEmpty else { return []}
 isSearching = true
 lastQuery = trimmed
 defer { isSearching = false}
@@ -72,13 +72,13 @@ return []
 /// Citations block for chat: numbered title + snippet + link,
 /// so her answer carries its sources.
 static func citationText(query: String, results: [SearchResult]) -> String {
-guard!results.isEmpty else {
+guard !results.isEmpty else {
 return "「\(query)」没查到结果。"
 }
 var lines = ["查了「\(query)」，来源在这儿："]
 for (index, result) in results.prefix(5).enumerated() {
 lines.append("\(result.title)")
-if!result.snippet.isEmpty {
+if !result.snippet.isEmpty {
 lines.append(result.snippet)
 }
 lines.append(result.url)
@@ -98,7 +98,7 @@ let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText
 for match in matches.reversed() {
 let query = nsText.substring(with: match.range(at: 1))
 .trimmingCharacters(in:.whitespaces)
-if!query.isEmpty { queries.insert(query, at: 0)}
+if !query.isEmpty { queries.insert(query, at: 0)}
 cleaned = (cleaned as NSString).replacingCharacters(in: match.range, with: "")
 }
 return (cleaned.trimmingCharacters(in:.whitespacesAndNewlines), queries)
@@ -122,7 +122,7 @@ do {
 } catch {
 throw SearchError.offline
 }
-if let http = response as? HTTPURLResponse, http.statusCode!= 200 {
+if let http = response as? HTTPURLResponse, http.statusCode != 200 {
 throw SearchError.http(http.statusCode)
 }
 guard let html = String(data: data, encoding:.utf8) else {
@@ -152,7 +152,7 @@ var results: [SearchResult] = []
 for (index, anchor) in anchors.enumerated() {
 let href = nsHTML.substring(with: anchor.range(at: 1))
 let title = stripTags(nsHTML.substring(with: anchor.range(at: 2)))
-guard!title.isEmpty, let url = decodeRedirect(href) else { continue}
+guard !title.isEmpty, let url = decodeRedirect(href) else { continue}
 var snippet = ""
 if index < snippets.count {
 snippet = stripTags(nsHTML.substring(with: snippets[index].range(at: 1)))
