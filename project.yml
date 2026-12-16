@@ -11,8 +11,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.2.3"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "0.2.4"
+    CURRENT_PROJECT_VERSION: "6"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
@@ -23,6 +23,29 @@ settings:
 # git-ignored; the download step recreates it on every build.
 
 targets:
+  # WhisperBridge isolates every whisper.cpp C call in its own
+  # module. llama.xcframework and whisper.xcframework both
+  # ship ggml headers with differing ggml_type definitions;
+  # under whole-module compilation, `import llama` and
+  # `import whisper` in one target collide. The app target
+  # therefore never imports whisper — it talks to
+  # WhisperBridge's pure-Swift API instead.
+  WhisperBridge:
+    type: framework
+    platform: iOS
+    sources:
+      - path: WhisperBridge
+    dependencies:
+      - framework: Frameworks/whisper.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mozhi.whisperbridge
+        DEFINES_MODULE: "YES"
+        SKIP_INSTALL: "YES"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+
   MozhiApp:
     type: application
     platform: iOS
@@ -36,7 +59,12 @@ targets:
       # downloaded by CI into Frameworks/ before xcodegen runs.
       - framework: Frameworks/llama.xcframework
         embed: true
+      # whisper.xcframework is embedded for WhisperBridge's
+      # runtime use; the app target itself never imports the
+      # whisper module (see WhisperBridge above).
       - framework: Frameworks/whisper.xcframework
+        embed: true
+      - target: WhisperBridge
         embed: true
       - framework: AVFoundation.framework
       - framework: Speech.framework
