@@ -3,6 +3,39 @@ import UIKit
 import WebKit
 import Combine
 
+/// Auto-watch ("她自己实时看") tuning, all in one place so
+/// real-device calibration touches exactly one struct. The
+/// bubble no longer waits for iuL to tap「看看画面」: while a
+/// video plays she captures frames herself, follows captions
+/// and transcripts, and reacts on her own when something
+/// actually changes.
+struct AutoWatchConfig {
+    /// How often playback state is polled.
+    static let pollIntervalSeconds: TimeInterval = 2
+    /// Frame capture cadence while playing.
+    static let frameIntervalSeconds: TimeInterval = 5
+    /// Subtitle/danmaku refresh cadence.
+    static let captionIntervalSeconds: TimeInterval = 15
+    /// Minimum gap between her proactive reactions (same
+    /// rhythm as the Xiaoshou co-browsing rule: speak during
+    /// long videos, but not constantly).
+    static let reactionCooldownSeconds: TimeInterval = 15
+    /// Danmaku churns constantly on busy videos; a danmaku-only
+    /// change (static picture, no new subtitles/transcript)
+    /// needs this longer gap so she does not narrate the
+    /// comment stream.
+    static let danmakuOnlyCooldownSeconds: TimeInterval = 45
+    /// Mean absolute grayscale difference (0...1) on a 32x32
+    /// fingerprint above which the picture counts as changed.
+    static let frameChangeThreshold: Double = 0.06
+    /// Consecutive capture failures before auto-watch degrades
+    /// to caption/transcript-driven reactions.
+    static let frameFailureLimit = 2
+    /// While degraded, retry frame capture this often (the
+    /// player may switch to a capturable stream).
+    static let degradedFrameRetrySeconds: TimeInterval = 30
+}
+
 /// One link extracted from the current page.
 struct BrowserLink: Identifiable, Equatable {
     let text: String
@@ -447,6 +480,41 @@ final class BrowserTool: NSObject, ObservableObject, BrowserTooling {
 
     func captureVideoFrame() async -> UIImage? {
         await captureVideoFrameResult().image
+    }
+
+    /// 32x32 grayscale fingerprint of a captured frame, used by
+    /// auto-watch to tell "the picture changed" from "same
+    /// scene, new compression noise" without a vision model.
+    /// Returns 1024 bytes (0...255) or nil when the image has
+    /// no drawable backing.
+    static func frameFingerprint(_ image: UIImage) -> [UInt8]? {
+        guard let cgImage = image.cgImage else { return nil }
+        let side = 32
+        var pixels = [UInt8](repeating: 0, count: side * side)
+        guard let context = CGContext(
+            data: &pixels,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: side,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        context.interpolationQuality = .low
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+        return pixels
+    }
+
+    /// Mean absolute difference between two fingerprints,
+    /// normalized to 0...1. Mismatched sizes count as fully
+    /// changed (a resolution switch is a scene change).
+    static func frameDifference(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 1 }
+        var total = 0
+        for i in a.indices {
+            total += abs(Int(a[i]) - Int(b[i]))
+        }
+        return Double(total) / Double(a.count) / 255.0
     }
 
     func captureVideoFrameResult() async -> VideoFrameCaptureResult {

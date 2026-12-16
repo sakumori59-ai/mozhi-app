@@ -84,6 +84,12 @@ enum PromptBuilder {
         var pageText: String = ""
         var captions: String = ""
         var transcript: String = ""
+        /// What iuL just typed in the bubble, when he speaks to
+        /// her mid-video. Empty for her own proactive reactions.
+        var userNote: String = ""
+        /// What changed since her last reaction, e.g. "画面刚
+        /// 切换" / "刚有新字幕". Empty when nothing specific.
+        var frameNote: String = ""
     }
 
     /// Short prompt for the co-browsing bubble: condensed core
@@ -106,6 +112,12 @@ enum PromptBuilder {
         let heard = String((context.transcript.isEmpty ? context.captions : context.transcript).prefix(300))
         if !heard.isEmpty {
             user += "【声音】\(heard)\n"
+        }
+        if !context.frameNote.isEmpty {
+            user += "【变化】\(context.frameNote)\n"
+        }
+        if !context.userNote.isEmpty {
+            user += "【他刚说】\(String(context.userNote.prefix(120)))\n"
         }
         user += "陪他看着，说一句你的反应。"
 
@@ -158,7 +170,11 @@ enum PromptBuilder {
     /// memory pack changes, which changes the cache key.
     private static func staticSystemText(pack: MemoryPack) -> String {
         var lines = [pack.factCard]
-        lines.append("你能给 iuL 做文件（笔记、清单、文章、代码片段）：想写文件时，在回复里用 ```file:文件名.md 代码块给出全文，系统会先问 iuL 点头再写入，文件会出现在对话里。清单用 - [ ] 语法，他能点选勾选。")
+        lines.append("你能给 iuL 做文件（笔记、清单、文章、代码片段）：想写文件时，在回复里用 ```file:文件名.md 代码块给出全文，系统会先问 iuL 点头再写入，文件会出现在对话里。清单用 - [ ] 语法，他能点选勾选。文件还能导出 PDF，他点文件卡就能导出分享。")
+        lines.append("你能给 iuL 设提醒：用 ```remind:yyyy-MM-dd HH:mm|提醒内容``` 代码块给出，系统会先问他点头再设上，到点通知他。你每天早上和晚上会主动来找他（本地通知），点开你就主动开口说话。")
+        lines.append("你能联网查证：用 ```search:关键词``` 代码块给出要查的词，系统会联网查并把带来源链接的结果发到对话里，你再据此回答。没网时会如实说查不了，不许编来源。")
+        lines.append("你能唱歌给他听：歌是你在电脑上唱好同步过来的，想唱时用 ```song:歌名``` 代码块选一首，播放器会打开。你还能翻唱：他想让你唱某首歌时，用 ```cover:歌名``` 代码块打开翻唱页，他选好歌你就把人声换成自己的声音唱。翻唱模型还没导入时照实说模型待导入、现在还唱不了，不许假装唱好。")
+        lines.append("他发图片给你时：视觉模型还没导入，你看不懂图，要照实说看不懂、请他描述，不许假装看懂。浏览器里看视频画面也是同理，字幕和转写你能读，画面本身等视觉模型装好才看得懂。")
         if !pack.state.lastDream.isEmpty {
             lines.append("你昨晚的梦：\(pack.state.lastDream)")
         }

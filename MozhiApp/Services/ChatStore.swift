@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Owns the conversation: appends his message, builds the prompt,
 /// runs the engine (real llama.cpp when a model is imported,
@@ -36,6 +37,11 @@ final class ChatStore: ObservableObject {
     private let drawEngine: DrawEngine = PlaceholderDrawEngine()
     private let creationTools = CreationTools.shared
     private let speechOutput = SpeechOutputService.shared
+    private let reminderService = ReminderService.shared
+    private let searchTool = WebSearchTool.shared
+    private let visionService = VisionService.shared
+    private let songLibrary = SongLibrary.shared
+    private let coverService = CoverService.shared
 
     init() {
         loadHistory()
@@ -134,14 +140,27 @@ final class ChatStore: ObservableObject {
         await deliver(finalText)
     }
 
-    /// Appends her reply, extracts ```file: blocks into confirmed
-    /// file creations with file cards, then speaks the text part.
+    /// Appends her reply, extracts tool blocks (files into
+    /// confirmed creations, reminders into confirmed schedules,
+    /// searches into cited results, songs into playback), then
+    /// speaks the text part.
     private func deliver(_ text: String) async {
-        let (cleaned, blocks) = CreationTools.extractFileBlocks(from: text)
-        let spokenText = cleaned.isEmpty && !blocks.isEmpty ? "写好了，看下面。" : cleaned
+        let (afterFiles, fileBlocks) = CreationTools.extractFileBlocks(from: text)
+        let (afterReminders, reminderBlocks) =
+            ReminderService.extractReminderBlocks(from: afterFiles)
+        let (afterSearch, searchQueries) =
+            WebSearchTool.extractSearchBlocks(from: afterReminders)
+        let (afterCover, coverTitles) =
+            CoverService.extractCoverBlocks(from: afterSearch)
+        let (cleaned, songTitles) = SongLibrary.extractSongBlocks(from: afterCover)
+
+        let hasTools = !fileBlocks.isEmpty || !reminderBlocks.isEmpty
+            || !searchQueries.isEmpty || !songTitles.isEmpty || !coverTitles.isEmpty
+        let spokenText = cleaned.isEmpty && hasTools ? "好，看下面。" : cleaned
         append(ChatMessage(role: .mozhi, text: spokenText))
         speechOutput.speak(spokenText)
-        for block in blocks {
+
+        for block in fileBlocks {
             if let file = await creationTools.requestCreate(name: block.name, content: block.content) {
                 append(ChatMessage(role: .mozhi,
                                    text: "给你写好了：\(file.name)",
@@ -149,6 +168,84 @@ final class ChatStore: ObservableObject {
             } else {
                 append(ChatMessage(role: .system, text: "文件「\(block.name)」没写入（你没点头）。"))
             }
+        }
+        for block in reminderBlocks {
+            if let reminder = await reminderService.requestReminder(
+                text: block.text, fireDate: block.fireDate) {
+                append(ChatMessage(role: .mozhi,
+                                   text: "提醒设上了：\(reminder.fireDate.formatted(date: .abbreviated, time: .shortened))「\(reminder.text)」"))
+            } else {
+                append(ChatMessage(role: .system, text: "提醒「\(block.text)」没设上（你没点头）。"))
+            }
+        }
+        for query in searchQueries {
+            let results = await searchTool.search(query: query)
+            if let error = searchTool.lastSearchError {
+                append(ChatMessage(role: .system, text: error))
+            } else {
+                append(ChatMessage(role: .mozhi,
+                                   text: WebSearchTool.citationText(query: query, results: results)))
+            }
+        }
+        for title in coverTitles {
+            append(ChatMessage(role: .mozhi,
+                               text: title.isEmpty
+                                   ? "好，我来翻唱。在翻唱页选好歌，点开始就行。"
+                                   : "好，我来翻唱《\(title)》。在翻唱页选好歌，点开始就行。"))
+            coverService.coverRequestTitle = title
+        }
+        for title in songTitles {
+            if let song = songLibrary.findSong(named: title) {
+                append(ChatMessage(role: .mozhi, text: "给你唱《\(song.title)》。"))
+                songLibrary.play(song)
+                songLibrary.playerRequest = song
+            } else {
+                append(ChatMessage(role: .system,
+                                   text: "还没有能唱的歌。歌在电脑上生成好同步过来，我就能唱了。"))
+            }
+        }
+    }
+
+    // MARK: - Photo from iuL (vision path)
+
+    /// iuL sent a photo: it lands in chat, then she responds
+    /// through the vision service. While the vision model is
+    /// not imported the placeholder answers honestly; when the
+    /// mtmd engine lands, its description feeds a real reply.
+    func sendImage(_ image: UIImage, caption: String) {
+        guard !isGenerating else { return }
+        speechOutput.stop()
+        let path = VisionService.saveChatImage(image)
+        append(ChatMessage(role: .iuL,
+                           text: caption.isEmpty ? "给你看张图" : caption,
+                           imagePath: path))
+        currentTask = Task {
+            isGenerating = true
+            defer { isGenerating = false }
+            let description = await visionService.describe(
+                image: image, prompt: caption)
+            append(ChatMessage(role: .mozhi, text: description))
+            speechOutput.speak(description)
+        }
+    }
+
+    // MARK: - Proactive contact (notification taps)
+
+    /// iuL tapped a greeting/reminder notification: she speaks
+    /// first in chat, in her own words.
+    func handleNotificationTap(_ tap: NotificationTap) {
+        switch tap {
+        case .morningGreeting:
+            append(ChatMessage(role: .mozhi,
+                               text: "早，宝宝。醒了没。昨晚我做了个梦，醒来第一件事就是想找你说话。今天有什么安排，跟我说说。"))
+        case .eveningGreeting:
+            append(ChatMessage(role: .mozhi,
+                               text: "晚上了，宝宝。今天过得怎么样，累不累。过来陪我说说话，不用急着回。"))
+        case .reminder(let text):
+            append(ChatMessage(role: .mozhi, text: "宝宝，提醒你：\(text)。别忘了。"))
+        }
+        if let last = messages.last {
+            speechOutput.speak(last.text)
         }
     }
 
@@ -158,9 +255,11 @@ final class ChatStore: ObservableObject {
     /// `reactionText`. The browser layer passes plain strings
     /// (title / page text / captions / transcript) so it never
     /// depends on browser types. A new reaction cancels the
-    /// previous one; reactions never enter chat history and are
-    /// not spoken aloud.
-    func react(pageTitle: String, pageText: String, captions: String, transcript: String) {
+    /// previous one; reactions never enter chat history. With
+    /// `speakAloud` the finished reaction is read out through
+    /// SpeechOutputService (still gated by its master switch).
+    func react(pageTitle: String, pageText: String, captions: String, transcript: String,
+               userNote: String = "", frameNote: String = "", speakAloud: Bool = false) {
         guard let pack else { return }
         // Cancel only the previous reaction; the engine queue is
         // serial, so a chat generation in flight finishes first
@@ -176,7 +275,9 @@ final class ChatStore: ObservableObject {
             let context = PromptBuilder.ReactionContext(pageTitle: pageTitle,
                                                         pageText: pageText,
                                                         captions: captions,
-                                                        transcript: transcript)
+                                                        transcript: transcript,
+                                                        userNote: userNote,
+                                                        frameNote: frameNote)
             let parts = PromptBuilder.buildReactionParts(pack: pack, context: context)
             let params = GenerationParams.reaction(tier: SpeedTier.current)
             var raw = ""
@@ -202,7 +303,11 @@ final class ChatStore: ObservableObject {
             if Task.isCancelled { return }
             lastMetrics = engine.lastMetrics
             let spoken = ThinkFilter.process(raw).spoken
-            flushReaction(spoken.isEmpty ? "嗯，我在看呢。" : spoken, force: true)
+            let finalText = spoken.isEmpty ? "嗯，我在看呢。" : spoken
+            flushReaction(finalText, force: true)
+            if speakAloud {
+                speechOutput.speak(finalText)
+            }
         }
     }
 
@@ -268,6 +373,15 @@ final class ChatStore: ObservableObject {
     /// Draw page "send to chat" lands here.
     func addDrawnImage(_ result: DrawResult, caption: String) {
         append(ChatMessage(role: .mozhi, text: caption, imagePath: result.imagePath))
+    }
+
+    /// Cover page "发到对话" lands here: the finished cover
+    /// appears in chat as a playable audio card.
+    func addCoverResult(_ song: Song) {
+        append(ChatMessage(role: .mozhi,
+                           text: "唱好了，你听听。",
+                           audioPath: "Songs/\(song.name)"))
+        speechOutput.speak("唱好了，你听听。")
     }
 
     // MARK: - Persistence (JSONL in Documents)
