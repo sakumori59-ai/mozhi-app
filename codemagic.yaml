@@ -1,0 +1,33 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build unsigned IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m1
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Archive (unsigned)
+        script: |
+          xcodebuild archive \
+            -project MozhiApp.xcodeproj \
+            -scheme MozhiApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/MozhiApp.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        script: |
+          mkdir -p build/Payload
+          cp -R build/MozhiApp.xcarchive/Products/Applications/MozhiApp.app build/Payload/
+          cd build && zip -qr MozhiApp-unsigned.ipa Payload
+    artifacts:
+      - build/MozhiApp-unsigned.ipa
