@@ -1,0 +1,60 @@
+name: Build unsigned IPA
+
+# Builds MozhiApp on a GitHub macOS runner and uploads an unsigned
+# .ipa artifact. SideStore re-signs it with iuL's Apple ID on the
+# phone (free signing: 7-day validity, max 3 sideloaded apps).
+# No certificates or secrets are needed in this repo.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "MozhiApp/**"
+      - "project.yml"
+      - ".github/workflows/build-ipa.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Archive (unsigned)
+        run: |
+          xcodebuild archive \
+            -project MozhiApp.xcodeproj \
+            -scheme MozhiApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/MozhiApp.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Package IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/MozhiApp.xcarchive/Products/Applications/MozhiApp.app build/Payload/
+          cd build && zip -qry MozhiApp.ipa Payload
+          ls -lh MozhiApp.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MozhiApp-ipa
+          path: build/MozhiApp.ipa
+          retention-days: 14
