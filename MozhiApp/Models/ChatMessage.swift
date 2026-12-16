@@ -1,0 +1,24 @@
+import Foundation
+
+enum MessageRole: String, Codable {
+    case mozhi   // her
+    case iuL     // him
+    case system  // local notices (sync results, errors); never sent to the model
+}
+
+struct ChatMessage: Identifiable, Codable, Equatable {
+    let id: UUID
+    let role: MessageRole
+    var text: String
+    let createdAt: Date
+    /// Relative path inside Documents for an image she drew into the chat.
+    var imagePath: String?
+
+    init(role: MessageRole, text: String, imagePath: String? = nil) {
+        self.id = UUID()
+        self.role = role
+        self.text = text
+        self.createdAt = Date()
+        self.imagePath = imagePath
+    }
+}
