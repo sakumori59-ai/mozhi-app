@@ -485,11 +485,13 @@ final class LlamaEngine: ChatEngine {
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         var loadedTokens = [llama_token](repeating: 0, count: expectedTokens.count)
         var loadedCount: Int = 0
-        let ok = loadedTokens.withUnsafeMutableBufferPointer { buf -> Bool in
+        // Release header: returns size_t (positive = ok, zero =
+        // failed), not Bool.
+        let loadedBytes = loadedTokens.withUnsafeMutableBufferPointer { buf -> Int in
             llama_state_seq_load_file(context, url.path, 0,
                                       buf.baseAddress, buf.count, &loadedCount)
         }
-        guard ok, loadedCount == expectedTokens.count,
+        guard loadedBytes > 0, loadedCount == expectedTokens.count,
               loadedTokens == expectedTokens else {
             llama_memory_clear(llama_get_memory(context), true)
             return false
@@ -509,7 +511,8 @@ final class LlamaEngine: ChatEngine {
         prefixCache = PrefixCache(key: key, tokens: tokens, stateData: data)
         let fileURL = prefixCacheFileURL(key: key)
         var mutableTokens = tokens
-        _ = mutableTokens.withUnsafeMutableBufferPointer { buf -> Bool in
+        // Release header: returns size_t bytes written (0 = failed).
+        _ = mutableTokens.withUnsafeMutableBufferPointer { buf -> Int in
             llama_state_seq_save_file(context, fileURL.path, 0,
                                       buf.baseAddress, buf.count)
         }
@@ -541,7 +544,8 @@ final class LlamaEngine: ChatEngine {
             guard let base = raw.baseAddress else { return 0 }
             return llama_state_seq_set_data(context, base.assumingMemoryBound(to: UInt8.self), data.count, 0)
         }
-        if restored != data.count {
+        // Header contract: positive = ok, zero = failed to load.
+        if restored == 0 {
             llama_memory_clear(llama_get_memory(context), true)
             return false
         }

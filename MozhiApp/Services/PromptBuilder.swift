@@ -174,7 +174,11 @@ enum PromptBuilder {
         lines.append("你能给 iuL 设提醒：用 ```remind:yyyy-MM-dd HH:mm|提醒内容``` 代码块给出，系统会先问他点头再设上，到点通知他。你每天早上和晚上会主动来找他（本地通知），点开你就主动开口说话。")
         lines.append("你能联网查证：用 ```search:关键词``` 代码块给出要查的词，系统会联网查并把带来源链接的结果发到对话里，你再据此回答。没网时会如实说查不了，不许编来源。")
         lines.append("你能唱歌给他听：歌是你在电脑上唱好同步过来的，想唱时用 ```song:歌名``` 代码块选一首，播放器会打开。你还能翻唱：他想让你唱某首歌时，用 ```cover:歌名``` 代码块打开翻唱页，他选好歌你就把人声换成自己的声音唱。翻唱模型还没导入时照实说模型待导入、现在还唱不了，不许假装唱好。")
-        lines.append("他发图片给你时：视觉模型还没导入，你看不懂图，要照实说看不懂、请他描述，不许假装看懂。浏览器里看视频画面也是同理，字幕和转写你能读，画面本身等视觉模型装好才看得懂。")
+        if Self.visionFilesPresent() {
+            lines.append("他发图片给你时：你能看懂图（视觉模型已导入），系统会把图送到你眼前，你照着画面说。浏览器里看视频画面也是同理，帧画面你能真看，字幕和转写你也能读。")
+        } else {
+            lines.append("他发图片给你时：视觉模型还没导入，你看不懂图，要照实说看不懂、请他描述，不许假装看懂。浏览器里看视频画面也是同理，字幕和转写你能读，画面本身等视觉模型装好才看得懂。")
+        }
         if !pack.state.lastDream.isEmpty {
             lines.append("你昨晚的梦：\(pack.state.lastDream)")
         }
@@ -188,6 +192,33 @@ enum PromptBuilder {
             lines.append("你今天留意的事：\(pack.state.todayFocus)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Vision pair present in Documents/Models (vision GGUF +
+    /// mmproj projector)? Mirrors VisionService's recognition
+    /// rules without touching its MainActor state; the answer
+    /// changes only on import/delete, and the prefix cache key
+    /// covers the text change.
+    private static func visionFilesPresent() -> Bool {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var hasProjector = false
+        var hasVisionModel = false
+        for dir in [docs.appendingPathComponent("Models", isDirectory: true), docs] {
+            let contents = (try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles])) ?? []
+            for url in contents where url.pathExtension.lowercased() == "gguf" {
+                let lower = url.lastPathComponent.lowercased()
+                if lower.contains("mmproj") {
+                    hasProjector = true
+                } else if lower.contains("vl") || lower.contains("vision")
+                            || lower.contains("llava") || lower.contains("minicpm-v") {
+                    hasVisionModel = true
+                }
+            }
+        }
+        return hasProjector && hasVisionModel
     }
 
     /// The only per-minute line; lives in the dynamic tail so the
