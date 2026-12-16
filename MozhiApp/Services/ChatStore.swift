@@ -1,20 +1,33 @@
 import Foundation
 
 /// Owns the conversation: appends his message, builds the prompt,
-/// runs the engine, applies ThinkFilter with proxy-style retries,
-/// appends her spoken reply. Chat history persists to Documents
-/// as JSONL (one message per line) so it survives relaunches and
-/// can be exported the same way the PC exports .jsonl chats.
+/// runs the engine (real llama.cpp when a model is imported,
+/// StubEngine as the no-model fallback), streams the spoken part
+/// to the UI as it forms, applies ThinkFilter with proxy-style
+/// retries, speaks the final reply, and handles her in-chat
+/// creations (drawings and files). History persists as JSONL in
+/// Documents, same export shape as the PC.
 @MainActor
 final class ChatStore: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
     @Published private(set) var isGenerating = false
+    @Published private(set) var isDrawing = false
+    /// Live spoken text while generating (think stays hidden);
+    /// empty while she is still thinking.
+    @Published private(set) var streamingText = ""
+    @Published private(set) var usingRealModel = false
 
     private var pack: MemoryPack?
-    private let engine: ChatEngine
+    private let llamaEngine = LlamaEngine()
+    private let stubEngine = StubEngine()
+    private var activeEngine: ChatEngine = StubEngine()
+    private var stubNoticeShown = false
+    private var currentTask: Task<Void, Never>?
+    private let drawEngine: DrawEngine = PlaceholderDrawEngine()
+    private let creationTools = CreationTools.shared
+    private let speechOutput = SpeechOutputService.shared
 
-    init(engine: ChatEngine = StubEngine()) {
-        self.engine = engine
+    init() {
         loadHistory()
     }
 
@@ -26,11 +39,20 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    // MARK: - Sending
+
     func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isGenerating else { return }
+        speechOutput.stop()
         append(ChatMessage(role: .iuL, text: trimmed))
-        Task { await reply(to: trimmed) }
+        currentTask = Task { await reply(to: trimmed) }
+    }
+
+    func stopGenerating() {
+        currentTask?.cancel()
+        llamaEngine.cancelGeneration()
+        speechOutput.stop()
     }
 
     private func reply(to userText: String) async {
@@ -39,18 +61,17 @@ final class ChatStore: ObservableObject {
             return
         }
         isGenerating = true
-        defer { isGenerating = false }
-
-        do {
-            try await engine.loadModelIfNeeded()
-        } catch {
-            append(ChatMessage(role: .system, text: error.localizedDescription))
-            return
+        streamingText = ""
+        defer {
+            isGenerating = false
+            streamingText = ""
         }
 
+        let engine = await resolveEngine()
         let history = Array(messages.dropLast())  // exclude the message just sent
         var spoken = ""
         for level in 0...2 {
+            if Task.isCancelled { return }
             let prompt = PromptBuilder.build(pack: pack,
                                              history: history,
                                              newUserText: userText,
@@ -61,7 +82,10 @@ final class ChatStore: ObservableObject {
             do {
                 var raw = ""
                 for try await chunk in engine.generate(prompt: prompt, params: params) {
+                    if Task.isCancelled { return }
                     raw += chunk
+                    let partial = Self.partialSpoken(from: raw)
+                    streamingText = ThinkFilter.looksLikeThink(partial) ? "" : partial
                 }
                 let result = ThinkFilter.process(raw)
                 if !result.needsRetry {
@@ -69,12 +93,92 @@ final class ChatStore: ObservableObject {
                     break
                 }
             } catch {
+                if Task.isCancelled { return }
                 append(ChatMessage(role: .system, text: error.localizedDescription))
                 return
             }
         }
-        append(ChatMessage(role: .mozhi,
-                           text: spoken.isEmpty ? ThinkFilter.fallback : spoken))
+        if Task.isCancelled { return }
+        let finalText = spoken.isEmpty ? ThinkFilter.fallback : spoken
+        await deliver(finalText)
+    }
+
+    /// Appends her reply, extracts ```file: blocks into confirmed
+    /// file creations with file cards, then speaks the text part.
+    private func deliver(_ text: String) async {
+        let (cleaned, blocks) = CreationTools.extractFileBlocks(from: text)
+        let spokenText = cleaned.isEmpty && !blocks.isEmpty ? "写好了，看下面。" : cleaned
+        append(ChatMessage(role: .mozhi, text: spokenText))
+        speechOutput.speak(spokenText)
+        for block in blocks {
+            if let file = await creationTools.requestCreate(name: block.name, content: block.content) {
+                append(ChatMessage(role: .mozhi,
+                                   text: "给你写好了：\(file.name)",
+                                   filePath: file.relativePath))
+            } else {
+                append(ChatMessage(role: .system, text: "文件「\(block.name)」没写入（你没点头）。"))
+            }
+        }
+    }
+
+    /// Spoken-so-far from a partial raw stream: everything after
+    /// the think close tag, tags stripped. Empty while thinking.
+    static func partialSpoken(from raw: String) -> String {
+        guard let close = raw.range(of: "</think>") else { return "" }
+        return String(raw[close.upperBound...])
+            .replacingOccurrences(of: "<think>", with: "")
+            .replacingOccurrences(of: "</think>", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Real engine when a model is imported and loads; otherwise
+    /// the stub, with a one-time honest notice.
+    private func resolveEngine() async -> ChatEngine {
+        do {
+            try await llamaEngine.loadModelIfNeeded()
+            usingRealModel = true
+            activeEngine = llamaEngine
+            return llamaEngine
+        } catch EngineError.modelNotInstalled {
+            usingRealModel = false
+            if !stubNoticeShown {
+                stubNoticeShown = true
+                append(ChatMessage(role: .system,
+                                   text: "模型还没导入，先用占位回复。去设置里导入 GGUF 模型文件，我就能真聊了。"))
+            }
+            activeEngine = stubEngine
+            return stubEngine
+        } catch {
+            append(ChatMessage(role: .system, text: error.localizedDescription))
+            usingRealModel = false
+            activeEngine = stubEngine
+            return stubEngine
+        }
+    }
+
+    // MARK: - In-chat drawing
+
+    func drawInChat(prompt: String) {
+        guard !isDrawing else { return }
+        let subject = prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "白色重瓣栀子花，玻璃瓶，木桌，雪窗"
+            : prompt
+        isDrawing = true
+        Task {
+            defer { isDrawing = false }
+            do {
+                let result = try await drawEngine.generate(params: DrawParams.auto(prompt: subject))
+                append(ChatMessage(role: .mozhi, text: result.note, imagePath: result.imagePath))
+                speechOutput.speak(result.note)
+            } catch {
+                append(ChatMessage(role: .system, text: error.localizedDescription))
+            }
+        }
+    }
+
+    /// Draw page "send to chat" lands here.
+    func addDrawnImage(_ result: DrawResult, caption: String) {
+        append(ChatMessage(role: .mozhi, text: caption, imagePath: result.imagePath))
     }
 
     // MARK: - Persistence (JSONL in Documents)

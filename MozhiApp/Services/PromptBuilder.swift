@@ -37,7 +37,7 @@ enum PromptBuilder {
             prompt += turn(role: "assistant", content: example.assistant)
         }
 
-        for message in history where message.role != .system {
+        for message in trimmedHistory(history) {
             let role = message.role == .iuL ? "user" : "assistant"
             prompt += turn(role: role, content: message.text)
         }
@@ -53,6 +53,31 @@ enum PromptBuilder {
         return prompt
     }
 
+    /// Keeps the newest history that fits the 8192 context beside
+    /// the fixed overhead (fact card + examples + core card,
+    /// ~3.5k tokens) and the 448-token reply budget. Token estimate
+    /// is conservative: CJK char = 1 token, other chars = 0.3.
+    /// Cards and examples are never trimmed (plan §4).
+    static func trimmedHistory(_ history: [ChatMessage], budget: Double = 3800) -> [ChatMessage] {
+        var kept: [ChatMessage] = []
+        var used: Double = 0
+        for message in history.reversed() where message.role != .system {
+            let cost = estimatedTokens(message.text) + 8
+            if used + cost > budget, !kept.isEmpty { break }
+            kept.append(message)
+            used += cost
+        }
+        return kept.reversed()
+    }
+
+    static func estimatedTokens(_ text: String) -> Double {
+        var total: Double = 0
+        for scalar in text.unicodeScalars {
+            total += scalar.value >= 0x2E80 ? 1.0 : 0.3
+        }
+        return total
+    }
+
     private static func turn(role: String, content: String) -> String {
         "<|im_start|>\(role)\n\(content)<|im_end|>\n"
     }
@@ -62,6 +87,7 @@ enum PromptBuilder {
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd HH:mm EEEE"
         var lines = [pack.factCard]
+        lines.append("你能给 iuL 做文件（笔记、清单、文章、代码片段）：想写文件时，在回复里用 ```file:文件名.md 代码块给出全文，系统会先问 iuL 点头再写入，文件会出现在对话里。清单用 - [ ] 语法，他能点选勾选。")
         lines.append("现在是 \(formatter.string(from: now))。")
         if !pack.state.lastDream.isEmpty {
             lines.append("你昨晚的梦：\(pack.state.lastDream)")

@@ -93,6 +93,37 @@ final class MemoryPackStore: ObservableObject {
         return hex == pack.checksum
     }
 
+    /// Manual import (the current delivery route: iuL transfers
+    /// memory-pack.json to the phone and picks it here). Verifies
+    /// the checksum, refuses downgrades, hot-swaps on success;
+    /// any failure keeps the current pack untouched. Returns an
+    /// error line, or nil on success.
+    func importPack(from pickedURL: URL) -> String? {
+        let scoped = pickedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: pickedURL)
+            let decoded = try JSONDecoder().decode(MemoryPack.self, from: data)
+            guard verifyChecksum(of: decoded, rawData: data) else {
+                statusLine = "导入的记忆包校验没过，没换"
+                return "这个记忆包校验没过（文件可能损坏或不是云端生成的），没换。"
+            }
+            if let current = pack, decoded.packVersion < current.packVersion {
+                statusLine = "导入的包比当前旧，没换"
+                return "导入的是 v\(decoded.packVersion)，比当前的 v\(current.packVersion) 旧，没换。"
+            }
+            try FileManager.default.createDirectory(
+                at: installedPackURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try data.write(to: installedPackURL, options: .atomic)
+            apply(decoded, source: "刚导入")
+            return nil
+        } catch {
+            statusLine = "记忆包导入没成，继续用当前包"
+            return "导入没成：\(error.localizedDescription)"
+        }
+    }
+
     /// Sync stub. Real flow once syncURL is set:
     /// download -> decode -> verify checksum -> require
     /// packVersion > current -> write Application Support -> apply.
