@@ -18,6 +18,8 @@ struct SettingsView: View {
     @StateObject private var transcribeService = TranscribeService.shared
     @State private var showFiles = false
     @State private var importError: String?
+    @AppStorage(SpeedTier.defaultsKey) private var speedTierRaw = SpeedTier.fast.rawValue
+    @State private var lastMetrics: SpeedMetrics?
 
     var body: some View {
         NavigationStack {
@@ -75,6 +77,33 @@ struct SettingsView: View {
                     Text("模型在电脑上下载好、传到手机后从这里导入。导入一次，之后更新只有几十 KB 的记忆包。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+
+                Section("反应速度") {
+                    Picker("档位", selection: $speedTierRaw) {
+                        ForEach(SpeedTier.allCases, id: \.rawValue) { tier in
+                            Text(tier.label).tag(tier.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("快：优先用 Q4 模型（Q4 比 Q6 快约三成，为估算，真机实测后修正），陪刷气泡反应上限 80 token。均衡：用当前选的模型，气泡上限 120 token。聊天回复两档都是完整预算。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("速度实测") {
+                    if let metrics = lastMetrics {
+                        LabeledContent("上次生成", value: metrics.mode)
+                        LabeledContent("首字", value: String(format: "%.0f ms", metrics.firstTokenMs))
+                        LabeledContent("预填充", value: String(format: "%.0f ms", metrics.prefillMs))
+                        LabeledContent("生成速度", value: String(format: "%.1f tok/s", metrics.tokensPerSecond))
+                        LabeledContent("前缀缓存", value: metrics.prefixCacheHit ? "命中" : "未命中（已重建）")
+                        LabeledContent("提示 / 生成", value: "\(metrics.promptTokens) / \(metrics.generatedTokens) token")
+                    } else {
+                        Text("还没测过。聊一句或陪刷一次，这里显示这台手机的真实数据。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section("语音") {
@@ -158,6 +187,7 @@ struct SettingsView: View {
             .onAppear {
                 modelStore.refresh()
                 transcribeService.refresh()
+                lastMetrics = SpeedMetrics.load()
             }
         }
     }
