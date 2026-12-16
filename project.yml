@@ -11,8 +11,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.2.5"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "0.2.6"
+    CURRENT_PROJECT_VERSION: "8"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
@@ -49,6 +49,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mozhi.whisperbridge
+        INFOPLIST_FILE: WhisperBridge/Info.plist
         DEFINES_MODULE: "YES"
         SKIP_INSTALL: "YES"
         CODE_SIGNING_ALLOWED: "NO"
@@ -56,6 +57,19 @@ targets:
         # whisper.framework sits next to WhisperBridge.framework
         # in the app's Frameworks dir at runtime.
         LD_RUNPATH_SEARCH_PATHS: "@loader_path/.. @executable_path/Frameworks"
+    # Explicit framework Info.plist: without it the archive
+    # validator rejects the embedded framework ("did not
+    # contain an Info.plist"). XcodeGen generates/merges the
+    # file at this path from these properties.
+    info:
+      path: WhisperBridge/Info.plist
+      properties:
+        CFBundlePackageType: FMWK
+        CFBundleIdentifier: com.mozhi.whisperbridge
+        CFBundleName: WhisperBridge
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        MinimumOSVersion: "17.0"
 
   MozhiApp:
     type: application
