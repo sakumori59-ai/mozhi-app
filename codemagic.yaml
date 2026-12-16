@@ -14,7 +14,7 @@ workflows:
       - name: Install XcodeGen
         script: brew install xcodegen
       - name: Download llama/whisper XCFrameworks
-        script: |
+        script: &download_xcframeworks |
           set -euo pipefail
           # Official prebuilt XCFrameworks. Neither repo has a root
           # Package.swift, so SwiftPM cannot resolve them; CI
@@ -117,3 +117,174 @@ workflows:
           cd build && zip -qr MozhiApp-unsigned.ipa Payload
     artifacts:
       - build/MozhiApp-unsigned.ipa
+
+  # Cloud-Mac signing with a free (personal team) Apple ID.
+  # Why: on iuL's Windows PC, Apple GSA rejects the account
+  # with -23783 ("a Mac with macOS 13+ is required to sign in
+  # with this Apple Account"), so AltServer/Sideloadly cannot
+  # sign there. Codemagic runners are real Macs, which is
+  # what this workflow relies on.
+  #
+  # Credentials are NEVER in this file. Set these as secure
+  # environment variables in the Codemagic UI (app settings
+  # -> Environment variables, "Secure" checked) before
+  # starting the build manually:
+  #   APPLE_ID        Apple ID email
+  #   APPLE_PASSWORD  Apple ID password
+  #   DEVICE_UDID     iPhone UDID to register + sign for
+  #   TWO_FACTOR_CODE (optional) fresh 6-digit 2FA code;
+  #                   generate it right before starting the
+  #                   build - the auth step runs early, but
+  #                   codes expire within minutes
+  #   APPLE_TEAM_ID   (optional) personal team ID; defaults
+  #                   to the first team Apple returns
+  #
+  # Signing tool: altsign-cli (github.com/xhzq233/altsign-cli),
+  # a CLI over AltSign. It authenticates via Apple GSA,
+  # creates/rotates the development certificate, registers
+  # the device UDID, creates the personal-team provisioning
+  # profile, and re-signs the IPA. Password and 2FA code are
+  # fed on stdin, never argv. The signed profile expires in
+  # 7 days (free-team limit); re-run this workflow to re-sign
+  # and reinstall over the old app (data is preserved).
+  ios-sign-personal-team:
+    name: Sign IPA (personal team)
+    max_build_duration: 30
+    instance_type: mac_mini_m1
+    # Manual start only: this workflow consumes credentials
+    # and a time-sensitive 2FA code, so it must never fire
+    # on push.
+    environment:
+      vars:
+        ALTSIGN_REPO: "https://github.com/xhzq233/altsign-cli.git"
+    scripts:
+      - name: Check signing environment variables
+        script: |
+          set -u
+          missing=0
+          for v in APPLE_ID APPLE_PASSWORD DEVICE_UDID; do
+            if [ -z "${!v:-}" ]; then
+              echo "ERROR: secure env var $v is not set (Codemagic UI -> Environment variables)"
+              missing=1
+            fi
+          done
+          if [ -z "${TWO_FACTOR_CODE:-}" ]; then
+            echo "NOTE: TWO_FACTOR_CODE not set; auth will fail if Apple challenges for 2FA"
+          fi
+          [ "$missing" -eq 0 ] || exit 1
+          echo "signing env vars present (values not printed)"
+          sw_vers
+      - name: Install XcodeGen and OpenSSL
+        script: brew install xcodegen openssl@3
+      - name: Build altsign-cli
+        script: |
+          set -euo pipefail
+          rm -rf .altsign-cli
+          git clone --depth 1 "$ALTSIGN_REPO" .altsign-cli
+          cd .altsign-cli && ./build.sh
+          test -x ./altsign-cli
+          ./altsign-cli --help | head -20
+      - name: Authenticate with Apple ID (early, 2FA code is time-sensitive)
+        script: |
+          set -u
+          cd .altsign-cli
+          # Password first line, 2FA code second line; both on
+          # stdin, never argv. Extra line is ignored when
+          # Apple does not challenge for 2FA.
+          if [ -n "${TWO_FACTOR_CODE:-}" ]; then
+            printf '%s\n%s\n' "$APPLE_PASSWORD" "$TWO_FACTOR_CODE" > .auth-input
+          else
+            printf '%s\n' "$APPLE_PASSWORD" > .auth-input
+          fi
+          set +e
+          ./altsign-cli list --apple-id "$APPLE_ID" < .auth-input > ../build-auth.log 2>&1
+          rc=$?
+          set -e
+          rm -f .auth-input
+          cd ..
+          echo "altsign list exit code: $rc"
+          # Classify GSA outcomes without echoing credentials.
+          if grep -q -- "-23783" build-auth.log; then
+            echo "GSA_CLASS: -23783 account still requires a Mac sign-in (cloud Mac did not clear it)"
+          elif grep -q -- "-23782" build-auth.log; then
+            echo "GSA_CLASS: -23782 GSA rejected the sign-in identity"
+          elif grep -qiE "two.factor|verification code|2FA" build-auth.log; then
+            echo "GSA_CLASS: 2FA required or code rejected - set a fresh TWO_FACTOR_CODE and re-run"
+          elif grep -q "503" build-auth.log; then
+            echo "GSA_CLASS: 503 Apple edge/rate limit - wait 20-30 min, do not retry in a loop"
+          elif [ "$rc" -eq 0 ]; then
+            echo "GSA_CLASS: authenticated"
+          else
+            echo "GSA_CLASS: other failure (see build-auth.log artifact)"
+          fi
+          tail -30 build-auth.log
+          [ "$rc" -eq 0 ]
+      - name: Download llama/whisper XCFrameworks
+        script: *download_xcframeworks
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Archive (unsigned)
+        script: |
+          xcodebuild archive \
+            -project MozhiApp.xcodeproj \
+            -scheme MozhiApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/MozhiApp.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        script: |
+          mkdir -p build/Payload
+          cp -R build/MozhiApp.xcarchive/Products/Applications/MozhiApp.app build/Payload/
+          cd build && zip -qr MozhiApp-unsigned.ipa Payload
+      - name: Sign IPA for device (personal team)
+        script: |
+          set -u
+          cd .altsign-cli
+          set +e
+          if [ -n "${APPLE_TEAM_ID:-}" ]; then
+            ./altsign-cli sign --team-id "$APPLE_TEAM_ID" \
+              --udid "$DEVICE_UDID" \
+              --ipa ../build/MozhiApp-unsigned.ipa \
+              --output ../build/MozhiApp-signed.ipa > ../build-sign.log 2>&1
+          else
+            ./altsign-cli sign \
+              --udid "$DEVICE_UDID" \
+              --ipa ../build/MozhiApp-unsigned.ipa \
+              --output ../build/MozhiApp-signed.ipa > ../build-sign.log 2>&1
+          fi
+          rc=$?
+          set -e
+          cd ..
+          echo "altsign sign exit code: $rc"
+          if grep -q -- "-23783" build-sign.log; then
+            echo "GSA_CLASS: -23783 account still requires a Mac sign-in"
+          elif grep -qiE "two.factor|verification code|2FA" build-sign.log; then
+            echo "GSA_CLASS: 2FA required or code rejected - set a fresh TWO_FACTOR_CODE and re-run"
+          elif grep -q "503" build-sign.log; then
+            echo "GSA_CLASS: 503 Apple edge/rate limit - wait 20-30 min, do not retry in a loop"
+          elif [ "$rc" -eq 0 ]; then
+            echo "SIGN_CLASS: signed"
+          else
+            echo "SIGN_CLASS: other failure (see build-sign.log artifact)"
+          fi
+          tail -40 build-sign.log
+          [ "$rc" -eq 0 ]
+          test -f build/MozhiApp-signed.ipa
+      - name: Verify signed IPA
+        script: |
+          set -euo pipefail
+          rm -rf build/verify && mkdir -p build/verify
+          cd build/verify && unzip -q ../MozhiApp-signed.ipa
+          APP=Payload/MozhiApp.app
+          test -f "$APP/embedded.mobileprovision"
+          codesign --verify --deep --strict "$APP" && echo "codesign verify OK"
+          codesign -dv "$APP" 2>&1 | grep -E "Identifier|TeamIdentifier|Authority" || true
+          echo "--- provisioning profile ---"
+          security cms -D -i "$APP/embedded.mobileprovision" > profile.plist
+          plutil -p profile.plist | grep -E "TeamIdentifier|ExpirationDate|application-identifier" || true
+          cd ../.. && ls -lh build/MozhiApp-signed.ipa
+    artifacts:
+      - build/MozhiApp-signed.ipa
+      - build-auth.log
+      - build-sign.log
