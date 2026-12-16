@@ -7,10 +7,12 @@ struct ContentView: View {
     @State private var showDrawPage = false
     @State private var showBrowserPage = false
     @State private var showFiles = false
+    @State private var browserInitialURL: String?
 
     var body: some View {
         NavigationStack {
-            ChatView(showBrowserPage: $showBrowserPage)
+            ChatView(showBrowserPage: $showBrowserPage,
+                     browserInitialURL: $browserInitialURL)
                 .navigationTitle("莫栀")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -55,7 +57,7 @@ struct ContentView: View {
             FilesView()
         }
         .fullScreenCover(isPresented: $showBrowserPage) {
-            BrowserView()
+            BrowserView(initialURL: browserInitialURL)
         }
         .background(theme.background.ignoresSafeArea())
     }
