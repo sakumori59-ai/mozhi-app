@@ -1,0 +1,364 @@
+# Sign IPA (personal team) on GitHub Actions.
+#
+# Why this exists alongside codemagic.yaml: on 2026-12-16
+# Apple GSA returned 503 (edge/rate limit) for Codemagic's
+# egress twice in a row after the client_info patch cleared
+# -23782. GitHub-hosted macOS runners use a different
+# egress pool, which may dodge that limit. Same signing
+# tool, same client_info patch, same classifications.
+#
+# Credentials are NEVER in this file. Set these repository
+# secrets (Settings -> Secrets and variables -> Actions)
+# before dispatching:
+#   APPLE_ID        Apple ID email
+#   APPLE_PASSWORD  Apple ID password
+#   DEVICE_UDID     iPhone UDID to register + sign for
+#   TWO_FACTOR_CODE (optional) fresh 6-digit 2FA code;
+#                   set it right before dispatching - the
+#                   auth step runs early, but codes
+#                   expire within minutes
+#   APPLE_TEAM_ID   (optional) personal team ID
+#
+# Manual dispatch only: this workflow consumes credentials
+# and a time-sensitive 2FA code, so it must never fire on
+# push. Password/2FA reach altsign-cli on stdin only.
+name: Sign IPA (personal team)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    name: Sign IPA (personal team)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      DEVICE_UDID: ${{ secrets.DEVICE_UDID }}
+      TWO_FACTOR_CODE: ${{ secrets.TWO_FACTOR_CODE }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ALTSIGN_REPO: "https://github.com/xhzq233/altsign-cli.git"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Check signing environment variables
+        run: |
+          set -u
+          missing=0
+          for v in APPLE_ID APPLE_PASSWORD DEVICE_UDID; do
+            if [ -z "${!v:-}" ]; then
+              echo "ERROR: secure env var $v is not set (GitHub repo Settings -> Secrets and variables -> Actions)"
+              missing=1
+            fi
+          done
+          if [ -z "${TWO_FACTOR_CODE:-}" ]; then
+            echo "NOTE: TWO_FACTOR_CODE not set; auth will fail if Apple challenges for 2FA"
+          fi
+          [ "$missing" -eq 0 ] || exit 1
+          echo "signing env vars present (values not printed)"
+          sw_vers
+          echo "anisette provider client_info (public strings, no secrets):"
+          curl -s --max-time 15 "${ALTSIGN_ANISETTE_SERVER:-https://mac-ani.jkcoxson.com}/v3/client_info" || echo "provider client_info fetch failed"
+          echo
+          echo "NOTE: client_info above is the server original; altsign-cli is patched at build time to report Mac OS X;26.6;25F84"
+      - name: Install XcodeGen and OpenSSL
+        run: |
+          brew install xcodegen openssl@3
+      - name: Build altsign-cli
+        run: |
+          set -euo pipefail
+          rm -rf .altsign-cli
+          git clone --depth 1 "$ALTSIGN_REPO" .altsign-cli
+          # PATCH: rewrite the anisette client_info OS segment
+          # to 26.6;25F84. The provider self-reports macOS
+          # 10.12.6, below Apple's 10.13 floor, which makes
+          # GSA reject SRP sign-in with -23782. The patch
+          # lands in remote_anisette.mm fetchWithError: right
+          # after the server client_info is validated, so
+          # provisioning requests, the cached-identity
+          # comparison, and deviceDescription (SRP
+          # X-MMe-Client-Info) all carry the new version and
+          # any stale unpatched identity is re-provisioned.
+          # Any patch failure aborts with a PATCH_CLASS line.
+          cat > patch-client-info.pl <<'PATCH_PL_EOF'
+          use strict;
+          use warnings;
+          my $f = $ARGV[0] or die "usage: patch-client-info.pl FILE\n";
+          open my $fh, '<', $f or die "open $f: $!";
+          local $/;
+          my $src = <$fh>;
+          close $fh;
+          my $anchor = q~        *error = AnisetteError(@"Anisette v3 server must supply client_info and user_agent."); return nil;
+              }
+          ~;
+          die "anchor not found in $f\n" unless index($src, $anchor) >= 0;
+          die "already patched\n" if index($src, 'ALTSIGN_CLIENT_INFO_PATCH') >= 0;
+          my $patch = $anchor . <<'OBJC';
+              // ALTSIGN_CLIENT_INFO_PATCH (2026-12-16): the anisette
+              // server self-reports macOS 10.12.6 in client_info; GSA
+              // rejects sign-in below the 10.13 floor with -23782 (not
+              // an account problem). Rewrite the OS version segment to
+              // 26.6;25F84 (SideStore-validated) right after fetching
+              // client_info, so provisioning requests, the cached
+              // identity comparison, and deviceDescription (the SRP
+              // X-MMe-Client-Info header) all carry the new version
+              // and any stale unpatched identity is re-provisioned.
+              {
+                  NSMutableDictionary *mutableInfo = [info mutableCopy];
+                  NSString *ci = mutableInfo[@"client_info"];
+                  NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"Mac OS X;[^;>]*;[^;>]*" options:0 error:nil];
+                  NSString *patched = [re stringByReplacingMatchesInString:ci options:0 range:NSMakeRange(0, ci.length) withTemplate:@"Mac OS X;26.6;25F84"];
+                  if (patched && ![patched isEqualToString:ci]) {
+                      mutableInfo[@"client_info"] = patched;
+                      info = mutableInfo;
+                      NSLog(@"[Anisette] client_info patched: %@", patched);
+                  } else {
+                      NSLog(@"[Anisette] client_info patch: no Mac OS X segment matched, leaving as-is: %@", ci);
+                  }
+              }
+          OBJC
+          my $count = ($src =~ s/\Q$anchor\E/$patch/);
+          die "substitution failed\n" unless $count == 1;
+          open my $out, '>', $f or die "write $f: $!";
+          print $out $src;
+          close $out;
+          print "client_info patch applied to $f\n";
+          PATCH_PL_EOF
+          if ! perl patch-client-info.pl .altsign-cli/remote_anisette.mm; then
+            echo "PATCH_CLASS: client-info-patch-failed (perl patch script error; see lines above)"
+            exit 1
+          fi
+          if ! grep -q "ALTSIGN_CLIENT_INFO_PATCH" .altsign-cli/remote_anisette.mm; then
+            echo "PATCH_CLASS: client-info-patch-failed (marker missing after patch)"
+            exit 1
+          fi
+          echo "PATCH_CLASS: client-info-patch-applied"
+          echo "patched client_info version segment: $(grep -o 'Mac OS X;26.6;25F84' .altsign-cli/remote_anisette.mm | head -1)"
+          cd .altsign-cli && ./build.sh
+          test -x ./altsign-cli
+          ./altsign-cli --help | head -20
+      - name: Authenticate with Apple ID (early, 2FA code is time-sensitive)
+        run: |
+          set -u
+          cd .altsign-cli
+          # Password first line, 2FA code second line; both on
+          # stdin, never argv. Extra line is ignored when
+          # Apple does not challenge for 2FA.
+          if [ -n "${TWO_FACTOR_CODE:-}" ]; then
+            printf '%s\n%s\n' "$APPLE_PASSWORD" "$TWO_FACTOR_CODE" > .auth-input
+          else
+            printf '%s\n' "$APPLE_PASSWORD" > .auth-input
+          fi
+          set +e
+          ./altsign-cli list --apple-id "$APPLE_ID" < .auth-input > ../build-auth.log 2>&1
+          rc=$?
+          set -e
+          rm -f .auth-input
+          cd ..
+          echo "altsign list exit code: $rc"
+          # Classify GSA outcomes without echoing credentials.
+          if grep -q -- "-23783" build-auth.log; then
+            echo "GSA_CLASS: -23783 account still requires a Mac sign-in (cloud Mac did not clear it)"
+          elif grep -q -- "-23782" build-auth.log; then
+            echo "GSA_CLASS: -23782 GSA rejected the sign-in identity"
+          elif grep -qiE "two.factor|verification code|2FA" build-auth.log; then
+            echo "GSA_CLASS: 2FA required or code rejected - set a fresh TWO_FACTOR_CODE and re-run"
+          elif grep -q "503" build-auth.log; then
+            echo "GSA_CLASS: 503 Apple edge/rate limit - wait 20-30 min, do not retry in a loop"
+          elif [ "$rc" -eq 0 ]; then
+            echo "GSA_CLASS: authenticated"
+          else
+            echo "GSA_CLASS: other failure (see build-auth.log artifact)"
+          fi
+          tail -30 build-auth.log
+          mkdir -p build
+          if grep -q -- "-23783" build-auth.log || grep -q -- "-23782" build-auth.log; then
+            echo "mac-block" > build/auth-class.txt
+          elif grep -qiE "two.factor|verification code|2FA" build-auth.log; then
+            echo "2fa" > build/auth-class.txt
+          elif grep -q "503" build-auth.log; then
+            echo "503" > build/auth-class.txt
+          elif [ "$rc" -eq 0 ]; then
+            echo "authenticated" > build/auth-class.txt
+          else
+            echo "other" > build/auth-class.txt
+          fi
+          echo "AUTH_CLASS: $(cat build/auth-class.txt)"
+          # Patch verification: the patched binary logs the
+          # rewritten client_info when it fetches anisette data.
+          grep -o "client_info patched: .*" build-auth.log | head -1 || echo "client_info patch line not found in auth log (check PATCH_CLASS in Build step)"
+          # No GUI fallback on GitHub Actions (headless runner, GUI
+          # login confirmed not viable in CI): every non-authenticated
+          # class stops here with its classification printed above.
+          case "$(cat build/auth-class.txt)" in
+            authenticated) exit 0 ;;
+            *) exit 1 ;;
+          esac
+      - name: Download llama/whisper XCFrameworks
+        run: |
+          set -euo pipefail
+          # Official prebuilt XCFrameworks. Neither repo has a root
+          # Package.swift, so SwiftPM cannot resolve them; CI
+          # downloads the release zips into Frameworks/ instead.
+          # Asset names are versioned (llama-<tag>-xcframework.zip),
+          # so releases/latest/download/<asset> cannot be used
+          # directly: resolve the tag first, verify the asset
+          # exists, and fall back to a pinned known-good tag.
+          # (Verified 2026-12-16: llama.cpp "latest" is a marker
+          # release whose nightly-tag.txt names the b-tag carrying
+          # the assets; whisper v1.9.5/v1.9.6 ship no xcframework
+          # asset, v1.9.1 does.)
+          LLAMA_FALLBACK_TAG="b13099"
+          WHISPER_FALLBACK_TAG="v1.9.1"
+          mkdir -p Frameworks .xcframework-tmp
+
+          head_ok() { curl -fsSL -o /dev/null --max-time 60 "$1"; }
+
+          # llama.cpp: latest release -> nightly-tag.txt -> b-tag
+          LLAMA_TAG=""
+          if curl -fsSL --max-time 60 -o .xcframework-tmp/nightly-tag.txt \
+              "https://github.com/ggml-org/llama.cpp/releases/latest/download/nightly-tag.txt"; then
+            LLAMA_TAG="$(tr -d '[:space:]' < .xcframework-tmp/nightly-tag.txt)"
+          fi
+          LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
+          if [ -z "$LLAMA_TAG" ] || ! head_ok "$LLAMA_URL"; then
+            echo "llama latest tag '${LLAMA_TAG}' has no xcframework asset; falling back to ${LLAMA_FALLBACK_TAG}"
+            LLAMA_TAG="$LLAMA_FALLBACK_TAG"
+            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
+          fi
+
+          # whisper.cpp: latest release tag -> versioned asset
+          WHISPER_TAG="$(curl -fsSL -o /dev/null -w '%{url_effective}' --max-time 60 \
+            "https://github.com/ggml-org/whisper.cpp/releases/latest" | sed 's|.*/tag/||')"
+          WHISPER_URL="https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/whisper-${WHISPER_TAG}-xcframework.zip"
+          if [ -z "$WHISPER_TAG" ] || ! head_ok "$WHISPER_URL"; then
+            echo "whisper latest tag '${WHISPER_TAG}' has no xcframework asset; falling back to ${WHISPER_FALLBACK_TAG}"
+            WHISPER_TAG="$WHISPER_FALLBACK_TAG"
+            WHISPER_URL="https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/whisper-${WHISPER_TAG}-xcframework.zip"
+          fi
+
+          echo "llama.cpp:   $LLAMA_URL"
+          echo "whisper.cpp: $WHISPER_URL"
+          curl -fL --retry 3 --max-time 600 -o .xcframework-tmp/llama.zip "$LLAMA_URL"
+          curl -fL --retry 3 --max-time 600 -o .xcframework-tmp/whisper.zip "$WHISPER_URL"
+          unzip -q -o .xcframework-tmp/llama.zip -d .xcframework-tmp/llama
+          unzip -q -o .xcframework-tmp/whisper.zip -d .xcframework-tmp/whisper
+          # Zips nest the bundle under build-apple/; locate it.
+          LLAMA_XCF="$(find .xcframework-tmp/llama -name 'llama.xcframework' -type d | head -1)"
+          WHISPER_XCF="$(find .xcframework-tmp/whisper -name 'whisper.xcframework' -type d | head -1)"
+          if [ -z "$LLAMA_XCF" ]; then echo "ERROR: llama.xcframework not found in llama.zip"; exit 1; fi
+          if [ -z "$WHISPER_XCF" ]; then echo "ERROR: whisper.xcframework not found in whisper.zip"; exit 1; fi
+          rm -rf Frameworks/llama.xcframework Frameworks/whisper.xcframework
+          cp -R "$LLAMA_XCF" Frameworks/llama.xcframework
+          cp -R "$WHISPER_XCF" Frameworks/whisper.xcframework
+          test -d Frameworks/llama.xcframework/ios-arm64
+          test -d Frameworks/whisper.xcframework/ios-arm64
+          echo "llama tag: $LLAMA_TAG"
+          echo "whisper tag: $WHISPER_TAG"
+          ls Frameworks/llama.xcframework Frameworks/whisper.xcframework
+          rm -rf .xcframework-tmp
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+      - name: Archive (unsigned)
+        run: |
+          xcodebuild archive \
+            -project MozhiApp.xcodeproj \
+            -scheme MozhiApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/MozhiApp.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/MozhiApp.xcarchive/Products/Applications/MozhiApp.app build/Payload/
+          cd build && zip -qr MozhiApp-unsigned.ipa Payload
+      - name: Sign IPA for device (personal team)
+        run: |
+          set -u
+          cd .altsign-cli
+          # Session from the Authenticate step is reused; stdin is
+          # only a fallback if sign re-prompts (password line 1,
+          # 2FA code line 2, never argv).
+          if [ -n "${TWO_FACTOR_CODE:-}" ]; then
+            printf '%s\n%s\n' "$APPLE_PASSWORD" "$TWO_FACTOR_CODE" > .auth-input
+          else
+            printf '%s\n' "$APPLE_PASSWORD" > .auth-input
+          fi
+          set +e
+          if [ -n "${APPLE_TEAM_ID:-}" ]; then
+            ./altsign-cli sign --team-id "$APPLE_TEAM_ID" \
+              --udid "$DEVICE_UDID" \
+              --ipa ../build/MozhiApp-unsigned.ipa \
+              --output ../build/MozhiApp-signed.ipa < .auth-input > ../build-sign.log 2>&1
+          else
+            ./altsign-cli sign \
+              --udid "$DEVICE_UDID" \
+              --ipa ../build/MozhiApp-unsigned.ipa \
+              --output ../build/MozhiApp-signed.ipa < .auth-input > ../build-sign.log 2>&1
+          fi
+          rc=$?
+          set -e
+          rm -f .auth-input
+          cd ..
+          echo "altsign sign exit code: $rc"
+          if grep -q -- "-23783" build-sign.log; then
+            echo "GSA_CLASS: -23783 account still requires a Mac sign-in"
+          elif grep -q -- "-23782" build-sign.log; then
+            echo "GSA_CLASS: -23782 GSA rejected the sign-in identity"
+          elif grep -qiE "two.factor|verification code|2FA" build-sign.log; then
+            echo "GSA_CLASS: 2FA required or code rejected - set a fresh TWO_FACTOR_CODE and re-run"
+          elif grep -q "503" build-sign.log; then
+            echo "GSA_CLASS: 503 Apple edge/rate limit - wait 20-30 min, do not retry in a loop"
+          elif [ "$rc" -eq 0 ]; then
+            echo "SIGN_CLASS: signed"
+          else
+            echo "SIGN_CLASS: other failure (see build-sign.log artifact)"
+          fi
+          tail -40 build-sign.log
+          [ "$rc" -eq 0 ]
+          test -f build/MozhiApp-signed.ipa
+      - name: Verify signed IPA
+        run: |
+          set -euo pipefail
+          rm -rf build/verify && mkdir -p build/verify
+          cd build/verify && unzip -q ../MozhiApp-signed.ipa
+          APP=Payload/MozhiApp.app
+          test -f "$APP/embedded.mobileprovision"
+          codesign --verify --deep --strict "$APP" && echo "codesign verify OK"
+          codesign -dv "$APP" 2>&1 | grep -E "Identifier|TeamIdentifier|Authority" || true
+          echo "--- provisioning profile ---"
+          security cms -D -i "$APP/embedded.mobileprovision" > profile.plist
+          plutil -p profile.plist | grep -E "TeamIdentifier|ExpirationDate|application-identifier" || true
+          cd ../.. && ls -lh build/MozhiApp-signed.ipa
+      - name: Redact logs before upload
+        if: always()
+        run: |
+          # GitHub masks registered secrets in logs, but the
+          # uploaded log files are raw: scrub the secret
+          # values out of them before they leave the runner.
+          for f in build-auth.log build-sign.log; do
+            [ -f "$f" ] || continue
+            for v in APPLE_PASSWORD TWO_FACTOR_CODE APPLE_ID; do
+              val="${!v:-}"
+              [ -n "$val" ] || continue
+              VAL="$val" perl -i -pe 'BEGIN { $v = $ENV{VAL} } s/\Q$v\E/***/g if $v' "$f"
+            done
+          done
+          echo "logs redacted"
+      - name: Upload signed IPA and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mozhi-signed-ipa
+          path: |
+            build/MozhiApp-signed.ipa
+            build-auth.log
+            build-sign.log
+            patch-client-info.pl
+          if-no-files-found: warn
