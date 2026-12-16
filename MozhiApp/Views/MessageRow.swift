@@ -8,6 +8,7 @@ import UIKit
 struct MessageRow: View {
     @EnvironmentObject private var theme: DayNightTheme
     @EnvironmentObject private var creationTools: CreationTools
+    @EnvironmentObject private var songLibrary: SongLibrary
     let message: ChatMessage
 
     @State private var showFile = false
@@ -16,7 +17,7 @@ struct MessageRow: View {
         switch message.role {
         case .mozhi:
             VStack(alignment: .leading, spacing: 8) {
-                Text(message.text)
+                messageText(message.text)
                     .font(.body)
                     .foregroundStyle(theme.primaryText)
                     .textSelection(.enabled)
@@ -27,6 +28,9 @@ struct MessageRow: View {
                 if let filePath = message.filePath {
                     fileCard(path: filePath)
                 }
+                if let audioPath = message.audioPath {
+                    audioCard(path: audioPath)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
@@ -34,13 +38,18 @@ struct MessageRow: View {
         case .iuL:
             HStack {
                 Spacer(minLength: 56)
-                Text(message.text)
-                    .font(.body)
-                    .foregroundStyle(theme.primaryText)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(theme.bubble, in: RoundedRectangle(cornerRadius: 16))
+                VStack(alignment: .trailing, spacing: 6) {
+                    if let imagePath = message.imagePath {
+                        drawnImage(path: imagePath)
+                    }
+                    Text(message.text)
+                        .font(.body)
+                        .foregroundStyle(theme.primaryText)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(theme.bubble, in: RoundedRectangle(cornerRadius: 16))
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 3)
@@ -54,6 +63,33 @@ struct MessageRow: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 6)
         }
+    }
+
+    /// Her text with tappable links when it carries sources
+    /// (search citations): bare URLs become links that ChatView
+    /// routes into the 小电脑 browser.
+    @ViewBuilder
+    private func messageText(_ text: String) -> some View {
+        if text.contains("http://") || text.contains("https://") {
+            Text(linkified(text))
+        } else {
+            Text(text)
+        }
+    }
+
+    private func linkified(_ text: String) -> AttributedString {
+        let mutable = NSMutableAttributedString(string: text)
+        let pattern = #"https?://[^\s）\)】]+"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return AttributedString(text)
+        }
+        let nsText = text as NSString
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
+            let urlString = nsText.substring(with: match.range)
+            guard let url = URL(string: urlString) else { continue }
+            mutable.addAttribute(.link, value: url, range: match.range)
+        }
+        return AttributedString(mutable)
     }
 
     @ViewBuilder
@@ -105,5 +141,47 @@ struct MessageRow: View {
                     .padding()
             }
         }
+    }
+
+    /// A cover she sang: play/pause + share, in chat.
+    @ViewBuilder
+    private func audioCard(path: String) -> some View {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(path)
+        let song = Song(name: url.lastPathComponent, url: url)
+        let isCurrent = songLibrary.currentSong == song
+        HStack(spacing: 10) {
+            Button {
+                if isCurrent, songLibrary.isPlaying {
+                    songLibrary.pause()
+                } else {
+                    songLibrary.play(song)
+                }
+            } label: {
+                Image(systemName: isCurrent && songLibrary.isPlaying
+                      ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(theme.accent)
+            }
+            .accessibilityLabel(isCurrent && songLibrary.isPlaying ? "暂停" : "播放翻唱")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(theme.primaryText)
+                Text(isCurrent ? songLibrary.currentTimeText : "她翻唱的 · 点开听")
+                    .font(.caption)
+                    .foregroundStyle(theme.secondaryText)
+            }
+            Spacer()
+            ShareLink(item: url) {
+                Image(systemName: "square.and.arrow.up")
+                    .foregroundStyle(theme.accent)
+            }
+            .accessibilityLabel("分享翻唱")
+        }
+        .padding(12)
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.border, lineWidth: 1))
+        .frame(maxWidth: 320)
     }
 }

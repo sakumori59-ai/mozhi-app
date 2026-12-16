@@ -3,10 +3,16 @@ import SwiftUI
 struct ChatView: View {
     @EnvironmentObject private var chatStore: ChatStore
     @EnvironmentObject private var creationTools: CreationTools
+    @EnvironmentObject private var reminderService: ReminderService
+    @EnvironmentObject private var songLibrary: SongLibrary
+    @EnvironmentObject private var coverService: CoverService
     @EnvironmentObject private var theme: DayNightTheme
     @Binding var showBrowserPage: Bool
+    /// URL a tapped search/citation link asks the browser to open.
+    @Binding var browserInitialURL: String?
 
     @State private var draft = ""
+    @State private var showSearch = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -40,9 +46,20 @@ struct ChatView: View {
                          onSend: send,
                          onStop: { chatStore.stopGenerating() },
                          onQuickDraw: { chatStore.drawInChat(prompt: draft) },
-                         onBrowserTap: { showBrowserPage = true })
+                         onBrowserTap: { showBrowserPage = true },
+                         onSearchTap: { showSearch = true },
+                         onPhotoPicked: { image in
+                             chatStore.sendImage(image, caption: draft)
+                             draft = ""
+                         })
         }
         .background(theme.background)
+        // Citation links open in her browser, not Safari.
+        .environment(\.openURL, OpenURLAction { url in
+            browserInitialURL = url.absoluteString
+            showBrowserPage = true
+            return .handled
+        })
         .alert(item: $creationTools.pendingWrite) { pending in
             Alert(title: Text(pending.isEdit ? "她想改文件" : "她想写个文件"),
                   message: Text("「\(pending.name)」\n\(pending.preview)"),
@@ -52,6 +69,35 @@ struct ChatView: View {
                   secondaryButton: .cancel(Text("不要")) {
                       creationTools.rejectPendingWrite()
                   })
+        }
+        .alert(item: $reminderService.pendingReminder) { pending in
+            Alert(title: Text("她想给你设个提醒"),
+                  message: Text("\(pending.whenText)\n「\(pending.text)」"),
+                  primaryButton: .default(Text("设上")) {
+                      reminderService.confirmPendingReminder()
+                  },
+                  secondaryButton: .cancel(Text("不要")) {
+                      reminderService.rejectPendingReminder()
+                  })
+        }
+        .sheet(isPresented: $showSearch) {
+            SearchView { url in
+                browserInitialURL = url
+                showBrowserPage = true
+            }
+        }
+        .sheet(item: $songLibrary.playerRequest) { _ in
+            SongPlayerView()
+        }
+        .sheet(isPresented: Binding(
+            get: { coverService.coverRequestTitle != nil },
+            set: { if !$0 { coverService.coverRequestTitle = nil } })) {
+            CoverView()
+        }
+        .onChange(of: reminderService.pendingTap) { _, tap in
+            guard let tap else { return }
+            reminderService.pendingTap = nil
+            chatStore.handleNotificationTap(tap)
         }
     }
 

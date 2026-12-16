@@ -14,21 +14,37 @@ private struct WebViewRepresentable: UIViewRepresentable {
 /// and watch video together over iuL's own network). The page is
 /// fully usable by iuL directly; the bubble shows what the local
 /// 莫栀 can currently read/hear/see through BrowserTool: page
-/// text, on-demand video frames, subtitles/danmaku, and safe
-/// audio-level state. Engine reactions replace the summary text
-/// once BrowserSnapshot.engineContext() is fed to the model.
+/// text, video frames, subtitles/danmaku, transcripts, and safe
+/// audio-level state.
+///
+/// Auto-watch (她自己实时看, default on): while a video plays
+/// she polls playback state, captures a frame every 5 s,
+/// follows captions/transcripts, and reacts on her own —
+/// streamed into the bubble — when the picture visibly changes
+/// or new spoken text arrives, at most once per cooldown.
+/// iuL no longer has to tap「看看画面」for her to look; the
+/// button and the bubble text field remain as immediate,
+/// cooldown-exempt ways to get her attention.
 struct BrowserView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var theme: DayNightTheme
+    @EnvironmentObject private var chatStore: ChatStore
+    /// Opened from a tapped search/citation link; nil = home.
+    var initialURL: String? = nil
 
     @StateObject private var tool = BrowserTool()
+    @StateObject private var visionService = VisionService.shared
+    @State private var lookingAtFrame = false
     @State private var addressText = ""
     @FocusState private var addressFieldFocused: Bool
 
     @State private var bubbleVisible = true
     @State private var bubbleExpanded = true
-    @State private var bubbleText = "陪你刷呢。点「看看这页」我读文字，点「看看画面」我截当前视频帧。"
+    @State private var bubbleText = "陪你刷呢。视频一播我就自己看，画面变了会说话；你也可以点「看看画面」叫我立刻看。"
     @State private var readingPage = false
+    @State private var bubbleInput = ""
+    @FocusState private var bubbleInputFocused: Bool
 
     @State private var capturedFrame: UIImage?
     @State private var frameStatusText = "还没看画面"
@@ -40,6 +56,40 @@ struct BrowserView: View {
     @State private var transcriptText: String?
     @State private var transcriptStatus = "还没听过这页的声音"
     @State private var autoTranscribe = false
+
+    // MARK: Auto-watch state
+
+    /// She watches on her own; iuL can turn it off in the bubble.
+    @AppStorage("autoWatchEnabled") private var autoWatchEnabled = true
+    /// Bubble reactions read aloud (still gated by the master
+    /// read-aloud switch in SpeechOutputService).
+    @AppStorage("autoWatchSpeak") private var autoWatchSpeak = true
+    @State private var watchPhase: WatchPhase = .waitingForVideo
+    @State private var lastFrameAt: Date?
+    @State private var lastReactionAt: Date?
+    @State private var frameCaptureFailures = 0
+    @State private var frameDegraded = false
+    /// Fingerprint / text keys as of her last reaction; change
+    /// is judged against these baselines, not the last tick.
+    @State private var reactedFingerprint: [UInt8]?
+    @State private var latestFingerprint: [UInt8]?
+    @State private var reactedCaptionKey = ""
+    @State private var latestCaptionKey = ""
+    @State private var reactedDanmakuKey = ""
+    @State private var latestDanmakuKey = ""
+    @State private var reactedTranscriptKey = ""
+    @State private var latestCaptions: [String] = []
+    @State private var latestDanmaku: [String] = []
+    @State private var wasPlaying = false
+    @State private var autoCapturing = false
+    @State private var lastWatchPageKey = ""
+
+    private enum WatchPhase {
+        case waitingForVideo
+        case watching
+        case paused
+        case degraded
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -61,7 +111,9 @@ struct BrowserView: View {
         }
         .background(theme.background)
         .onAppear {
-            if tool.urlString.isEmpty {
+            if let initialURL, !initialURL.isEmpty {
+                tool.loadAddress(initialURL)
+            } else if tool.urlString.isEmpty {
                 tool.loadAddress("https://www.bing.com")
             }
         }
@@ -69,9 +121,33 @@ struct BrowserView: View {
             if !addressFieldFocused {
                 addressText = newValue
             }
+            // New page: her change baselines belong to the old
+            // video; reset so the next playing video gets a
+            // fresh first reaction instead of a stale diff.
+            // Host+path only, so SPA hash/query churn on the
+            // same video does not reset her rhythm.
+            let pageKey = Self.pageKey(for: newValue)
+            if pageKey != lastWatchPageKey {
+                lastWatchPageKey = pageKey
+                resetWatchBaselines()
+            }
         }
-        .task(id: autoCaptionUpdates && bubbleVisible) {
-            guard autoCaptionUpdates && bubbleVisible else { return }
+        .onChange(of: tool.lastTranscript) { _, newValue in
+            // Transcript arrival is a change signal; the watch
+            // loop picks it up on its next tick (cooldown still
+            // applies to proactive reactions).
+            if let newValue, !newValue.isEmpty {
+                transcriptText = newValue
+            }
+        }
+        .task(id: autoWatchTaskID) {
+            guard autoWatchEnabled && bubbleVisible && scenePhase == .active else { return }
+            await autoWatchLoop()
+        }
+        .task(id: autoCaptionUpdates && bubbleVisible && !autoWatchEnabled) {
+            // Manual mode only: with auto-watch on, its loop
+            // drives the same 15 s caption refresh.
+            guard autoCaptionUpdates && bubbleVisible && !autoWatchEnabled else { return }
             await refreshMediaSummary()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(15))
@@ -210,10 +286,14 @@ struct BrowserView: View {
                 .accessibilityLabel("关掉气泡")
             }
             if bubbleExpanded {
-                Text(bubbleText)
+                Text(displayBubbleText)
                     .font(.footnote)
                     .foregroundStyle(theme.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Text(watchStatusText)
+                    .font(.caption2)
+                    .foregroundStyle(theme.secondaryText)
 
                 mediaPanel
 
@@ -243,6 +323,19 @@ struct BrowserView: View {
                         }
                     }
                     .disabled(readingPage || capturingFrame)
+
+                    Button {
+                        lookAtFrame()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if lookingAtFrame {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text("让她看看")
+                                .font(.footnote.bold())
+                        }
+                    }
+                    .disabled(readingPage || capturingFrame || lookingAtFrame)
                 }
 
                 HStack(spacing: 12) {
@@ -258,6 +351,26 @@ struct BrowserView: View {
                         }
                     }
                     .disabled(tool.isTranscribing)
+                }
+
+                HStack(spacing: 8) {
+                    Text("她自己看")
+                        .font(.footnote)
+                        .foregroundStyle(theme.secondaryText)
+                    Spacer()
+                    Toggle("", isOn: $autoWatchEnabled)
+                        .labelsHidden()
+                        .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    Text("反应念出声")
+                        .font(.footnote)
+                        .foregroundStyle(theme.secondaryText)
+                    Spacer()
+                    Toggle("", isOn: $autoWatchSpeak)
+                        .labelsHidden()
+                        .controlSize(.small)
                 }
 
                 HStack(spacing: 8) {
@@ -278,6 +391,26 @@ struct BrowserView: View {
                     Toggle("", isOn: $autoTranscribe)
                         .labelsHidden()
                         .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    TextField("跟她说一句", text: $bubbleInput)
+                        .focused($bubbleInputFocused)
+                        .font(.footnote)
+                        .submitLabel(.send)
+                        .onSubmit { sendBubbleNote() }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(theme.background.opacity(0.65), in: Capsule())
+                        .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                    Button {
+                        sendBubbleNote()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundStyle(theme.accent)
+                    }
+                    .accessibilityLabel("说给她听")
                 }
             }
         }
@@ -364,10 +497,226 @@ struct BrowserView: View {
         }
     }
 
-    /// Placeholder reaction path: reads the page through the tool
-    /// layer and shows what she can see. Once the real engine is
-    /// wired, this snapshot goes to the model and her reply lands
-    /// in the same bubble.
+    /// Her streamed reaction wins the bubble; the static text
+    /// is only the before-first-reaction placeholder and the
+    /// manual summary fallback.
+    private var displayBubbleText: String {
+        chatStore.reactionText.isEmpty ? bubbleText : chatStore.reactionText
+    }
+
+    private var watchStatusText: String {
+        guard autoWatchEnabled else { return "自动观看关着，点「看看画面」我才看" }
+        switch watchPhase {
+        case .waitingForVideo:
+            return "她在等视频出现"
+        case .watching:
+            if let lastFrameAt {
+                return "她在看 · 刚抓帧 \(Self.timeText(lastFrameAt))"
+            }
+            return "她在看"
+        case .paused:
+            return "视频停着，她等着"
+        case .degraded:
+            return "这站截不到帧，她靠字幕和转写跟"
+        }
+    }
+
+    private var autoWatchTaskID: String {
+        "\(autoWatchEnabled)-\(bubbleVisible)-\(scenePhase == .active)"
+    }
+
+    private static func timeText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    private static func pageKey(for urlString: String) -> String {
+        guard let components = URLComponents(string: urlString) else { return urlString }
+        return (components.host ?? "") + components.path
+    }
+
+    private func resetWatchBaselines() {
+        reactedFingerprint = nil
+        latestFingerprint = nil
+        reactedCaptionKey = ""
+        latestCaptionKey = ""
+        reactedDanmakuKey = ""
+        latestDanmakuKey = ""
+        reactedTranscriptKey = ""
+        latestCaptions = []
+        latestDanmaku = []
+        lastReactionAt = nil
+        lastFrameAt = nil
+        frameCaptureFailures = 0
+        frameDegraded = false
+        wasPlaying = false
+        watchPhase = .waitingForVideo
+    }
+
+    /// The auto-watch loop. Polls playback every 2 s; while a
+    /// video plays she captures a frame every 5 s and refreshes
+    /// captions/audio every 15 s (transcription keeps its own
+    /// 30 s loop). A reaction fires when the picture changed
+    /// versus her last reaction, new captions/danmaku arrived,
+    /// or a new transcript landed — at most once per cooldown,
+    /// and never while the picture is static and silent. The
+    /// first playing tick reacts immediately so opening a
+    /// video gets her voice within seconds, no taps needed.
+    private func autoWatchLoop() async {
+        var nextFrameAt = Date.distantPast
+        var nextCaptionAt = Date.distantPast
+        while !Task.isCancelled {
+            let status = await tool.mediaStatus()
+            if Task.isCancelled { break }
+            let now = Date()
+
+            if !status.hasVideo {
+                watchPhase = .waitingForVideo
+                wasPlaying = false
+            } else if !status.isPlaying {
+                watchPhase = .paused
+                wasPlaying = false
+            } else {
+                let justStarted = !wasPlaying
+                wasPlaying = true
+                watchPhase = frameDegraded ? .degraded : .watching
+
+                if justStarted {
+                    nextFrameAt = now
+                    nextCaptionAt = now
+                }
+                if now >= nextFrameAt {
+                    await autoCaptureFrame()
+                    nextFrameAt = now.addingTimeInterval(
+                        frameDegraded
+                            ? AutoWatchConfig.degradedFrameRetrySeconds
+                            : AutoWatchConfig.frameIntervalSeconds)
+                }
+                if now >= nextCaptionAt {
+                    await autoRefreshCaptions()
+                    nextCaptionAt = now.addingTimeInterval(
+                        AutoWatchConfig.captionIntervalSeconds)
+                }
+                await maybeReact(force: justStarted)
+            }
+
+            try? await Task.sleep(for: .seconds(AutoWatchConfig.pollIntervalSeconds))
+        }
+    }
+
+    private func autoCaptureFrame() async {
+        // Separate flag from the manual button's spinner so the
+        // 5 s cadence does not flicker the button states.
+        guard !autoCapturing && !capturingFrame else { return }
+        autoCapturing = true
+        defer { autoCapturing = false }
+        let result = await tool.captureVideoFrameResult()
+        switch result {
+        case .captured(let image):
+            capturedFrame = image
+            frameStatusText = result.statusText
+            lastFrameAt = Date()
+            frameCaptureFailures = 0
+            frameDegraded = false
+            latestFingerprint = BrowserTool.frameFingerprint(image)
+        case .unavailable(let reason):
+            frameStatusText = reason
+            frameCaptureFailures += 1
+            if frameCaptureFailures >= AutoWatchConfig.frameFailureLimit {
+                frameDegraded = true
+                watchPhase = .degraded
+            }
+        }
+    }
+
+    private func autoRefreshCaptions() async {
+        let details = await tool.extractCaptionDetails()
+        let audio = await tool.audioStatus()
+        latestCaptions = details.subtitles
+        latestDanmaku = details.danmaku
+        latestCaptionKey = details.subtitles.joined(separator: "|")
+        latestDanmakuKey = details.danmaku.joined(separator: "|")
+        captionSummary = Self.captionSummaryText(
+            subtitles: details.subtitles, danmaku: details.danmaku)
+        audioSummary = Self.audioSummaryText(
+            state: audio.state, level: audio.level, note: audio.note)
+    }
+
+    /// Change gate + cooldown. `force` is the first playing
+    /// tick and iuL's manual taps: react now, cooldown exempt.
+    private func maybeReact(force: Bool = false, userNote: String = "") async {
+        // Proactive reactions never pile onto a running one;
+        // iuL's manual taps preempt (react() cancels the old).
+        guard force || !chatStore.isReacting else { return }
+        let frameChanged: Bool
+        if let latestFingerprint, let reactedFingerprint {
+            frameChanged = BrowserTool.frameDifference(latestFingerprint, reactedFingerprint)
+                >= AutoWatchConfig.frameChangeThreshold
+        } else {
+            frameChanged = latestFingerprint != nil && reactedFingerprint == nil
+        }
+        let captionsChanged = !latestCaptionKey.isEmpty && latestCaptionKey != reactedCaptionKey
+        let danmakuChanged = !latestDanmakuKey.isEmpty && latestDanmakuKey != reactedDanmakuKey
+        let transcriptKey = tool.lastTranscript ?? ""
+        let transcriptChanged = !transcriptKey.isEmpty && transcriptKey != reactedTranscriptKey
+
+        guard force || frameChanged || captionsChanged || danmakuChanged || transcriptChanged else { return }
+        if !force, let lastReactionAt {
+            // Danmaku-only churn gets the long cooldown; a real
+            // picture/subtitle/transcript change uses the short
+            // one. Baselines only move on reaction, so a change
+            // blocked by cooldown still counts when it expires.
+            let danmakuOnly = danmakuChanged && !frameChanged && !captionsChanged && !transcriptChanged
+            let cooldown = danmakuOnly
+                ? AutoWatchConfig.danmakuOnlyCooldownSeconds
+                : AutoWatchConfig.reactionCooldownSeconds
+            if Date().timeIntervalSince(lastReactionAt) < cooldown {
+                return
+            }
+        }
+
+        var notes: [String] = []
+        if frameChanged { notes.append("画面刚变了") }
+        if captionsChanged { notes.append("刚有新字幕") }
+        if danmakuChanged && !captionsChanged { notes.append("弹幕在刷") }
+        if transcriptChanged { notes.append("刚听清一段声音") }
+        if frameDegraded { notes.append("这站截不到帧，只能靠字幕和声音") }
+
+        let pageText = await tool.extractText()
+        reactedFingerprint = latestFingerprint
+        reactedCaptionKey = latestCaptionKey
+        reactedDanmakuKey = latestDanmakuKey
+        reactedTranscriptKey = transcriptKey
+        lastReactionAt = Date()
+        chatStore.react(
+            pageTitle: tool.pageTitle,
+            pageText: pageText,
+            captions: (latestCaptions + latestDanmaku).joined(separator: " / "),
+            transcript: transcriptKey,
+            userNote: userNote,
+            frameNote: notes.joined(separator: "，"),
+            speakAloud: autoWatchSpeak)
+    }
+
+    /// iuL speaks to her from the bubble: immediate reaction,
+    /// cooldown exempt, his words ride along as userNote.
+    private func sendBubbleNote() {
+        let note = bubbleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return }
+        bubbleInput = ""
+        bubbleInputFocused = false
+        Task {
+            if autoWatchEnabled {
+                await autoCaptureFrame()
+                await autoRefreshCaptions()
+            }
+            await maybeReact(force: true, userNote: note)
+        }
+    }
+
+    /// Manual page read: shows what she can see and, with
+    /// auto-watch on, turns it into an immediate reaction.
     private func readCurrentPage() {
         readingPage = true
         Task {
@@ -375,23 +724,41 @@ struct BrowserView: View {
             let preview = snapshot.text
                 .replacingOccurrences(of: "\n", with: " ")
                 .prefix(120)
+            latestCaptions = snapshot.captions
+            latestDanmaku = snapshot.danmaku
+            latestCaptionKey = snapshot.captions.joined(separator: "|")
+            latestDanmakuKey = snapshot.danmaku.joined(separator: "|")
             captionSummary = Self.captionSummaryText(
                 subtitles: snapshot.captions, danmaku: snapshot.danmaku)
             audioSummary = Self.audioSummaryText(
                 state: snapshot.audioState, level: snapshot.audioLevel, note: snapshot.audioNote)
             bubbleText = "这页叫「\(snapshot.title)」。我能看到 \(snapshot.links.count) 个链接、\(snapshot.imageAlts.count) 张带说明的图。开头是：\(preview)……"
             readingPage = false
+            if autoWatchEnabled {
+                await maybeReact(force: true)
+            }
         }
     }
 
-    /// On-demand frame capture. Frames are never grabbed by the
-    /// 15-second loop; only this button spends that power.
+    /// Manual「看看画面」: capture now and react immediately,
+    /// cooldown exempt. Auto-watch uses the same capture path
+    /// on its own cadence.
     private func captureCurrentFrame() {
         capturingFrame = true
         Task {
             let snapshot = await tool.extractMediaSnapshot()
             capturedFrame = snapshot.videoFrame
             frameStatusText = snapshot.videoFrameStatus
+            if let frame = snapshot.videoFrame {
+                lastFrameAt = Date()
+                latestFingerprint = BrowserTool.frameFingerprint(frame)
+                frameCaptureFailures = 0
+                frameDegraded = false
+            }
+            latestCaptions = snapshot.captions
+            latestDanmaku = snapshot.danmaku
+            latestCaptionKey = snapshot.captions.joined(separator: "|")
+            latestDanmakuKey = snapshot.danmaku.joined(separator: "|")
             captionSummary = Self.captionSummaryText(
                 subtitles: snapshot.captions, danmaku: snapshot.danmaku)
             audioSummary = Self.audioSummaryText(
@@ -402,6 +769,31 @@ struct BrowserView: View {
                 bubbleText = "\(snapshot.videoFrameStatus)。不过这页我还能读：\(captionSummary)；\(audioSummary)。"
             }
             capturingFrame = false
+            await maybeReact(force: true)
+        }
+    }
+
+    /// "让她看看": capture the current frame and feed it to the
+    /// vision service. Until the vision model is imported she
+    /// says so honestly and leans on captions/transcript.
+    private func lookAtFrame() {
+        lookingAtFrame = true
+        Task {
+            let snapshot = await tool.extractMediaSnapshot()
+            capturedFrame = snapshot.videoFrame
+            frameStatusText = snapshot.videoFrameStatus
+            captionSummary = Self.captionSummaryText(
+                subtitles: snapshot.captions, danmaku: snapshot.danmaku)
+            audioSummary = Self.audioSummaryText(
+                state: snapshot.audioState, level: snapshot.audioLevel, note: snapshot.audioNote)
+            if let frame = snapshot.videoFrame {
+                let description = await visionService.describe(
+                    image: frame, prompt: "陪他看视频，说说画面里有什么")
+                bubbleText = description
+            } else {
+                bubbleText = "\(snapshot.videoFrameStatus)。这帧我看不了，不过字幕和声音我还能跟：\(captionSummary)"
+            }
+            lookingAtFrame = false
         }
     }
 
@@ -416,6 +808,12 @@ struct BrowserView: View {
         transcriptStatus = result.status
         if let text = result.text {
             bubbleText = "听到了（\(result.windowText)）：\(text.prefix(80))……"
+            // Fresh transcript is a change signal; auto-watch
+            // reacts to it right away instead of waiting for
+            // the next cooldown window.
+            if autoWatchEnabled {
+                await maybeReact(force: true)
+            }
         } else {
             bubbleText = result.status
         }

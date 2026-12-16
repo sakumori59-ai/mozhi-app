@@ -14,9 +14,18 @@ struct SettingsView: View {
 
     @State private var showModelImporter = false
     @State private var showWhisperImporter = false
+    @State private var showDemucsImporter = false
+    @State private var showRVCImporter = false
+    @StateObject private var coverModels = CoverModelStore.shared
     @State private var showPackImporter = false
     @StateObject private var transcribeService = TranscribeService.shared
     @State private var showFiles = false
+    @State private var showReminders = false
+    @State private var showSongs = false
+    @State private var showToday = false
+    @State private var showVisionImporter = false
+    @StateObject private var visionService = VisionService.shared
+    @StateObject private var songLibrary = SongLibrary.shared
     @State private var importError: String?
     @AppStorage(SpeedTier.defaultsKey) private var speedTierRaw = SpeedTier.fast.rawValue
     @State private var lastMetrics: SpeedMetrics?
@@ -142,9 +151,63 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("翻唱模型") {
+                    Text(coverModels.rvcStatusLine)
+                        .font(.subheadline)
+                    Text(coverModels.demucsStatusLine)
+                        .font(.subheadline)
+                    Button("导入 RVC 模型包（文件夹）") { showRVCImporter = true }
+                    Button("导入分轨模型（demucs*.mlmodelc）") { showDemucsImporter = true }
+                    Text("翻唱在手机上完成：RVC 三件套（contentvec / rmvpe / generator，可带 rvc-index.bin）把人声换成她的声音；整曲模式另需分轨模型先分人声和伴奏，分轨模式不用。模型在电脑上转好 CoreML 后传手机导入，转换方法见 BUILD-REPORT。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("文件") {
                     Button("我的文件") { showFiles = true }
-                    Text("她给你写的笔记、清单都在这里，可预览、勾选、分享导出。")
+                    Button("今日") { showToday = true }
+                    Text("她给你写的笔记、清单都在这里，可预览、勾选、导出 PDF 分享。「今日」聚合今天的提醒和还没勾完的清单项。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("提醒与问候") {
+                    Button("提醒与早晚问候") { showReminders = true }
+                    Text("她能在聊天里给你设提醒（先问你点头），每天早上和晚上随机时间主动来找你。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("她唱的歌") {
+                    Text(songLibrary.statusLine)
+                        .font(.subheadline)
+                    Button("打开播放器") { showSongs = true }
+                    Text("在聊天里说「唱歌」，她会选一首唱给你听。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("看懂图片（视觉）") {
+                    Text(visionService.statusLine)
+                        .font(.subheadline)
+                    ForEach(visionService.modelFiles) { file in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(file.name)
+                                Text(file.isProjector ? "投影器 mmproj · \(file.sizeText)" : "视觉模型 · \(file.sizeText)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .swipeActions {
+                            Button("删除", role: .destructive) {
+                                visionService.delete(file)
+                            }
+                        }
+                    }
+                    Button("导入视觉文件（.gguf / mmproj）") { showVisionImporter = true }
+                    Text("在聊天里发图片给她、或在浏览器点「让她看看」，她会走视觉接口。模型没装好前她会照实说看不懂，不假装。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -175,8 +238,31 @@ struct SettingsView: View {
                           allowedContentTypes: [UTType(filenameExtension: "bin") ?? .data]) { result in
                 handleImport(result) { url in transcribeService.importWhisperModel(from: url) }
             }
+            .fileImporter(isPresented: $showRVCImporter,
+                          allowedContentTypes: [.folder,
+                                                UTType(filenameExtension: "mlmodelc") ?? .data,
+                                                UTType(filenameExtension: "bin") ?? .data]) { result in
+                handleImport(result) { url in coverModels.importRVCPackage(from: url) }
+            }
+            .fileImporter(isPresented: $showDemucsImporter,
+                          allowedContentTypes: [UTType(filenameExtension: "mlmodelc") ?? .folder]) { result in
+                handleImport(result) { url in coverModels.importDemucsModel(from: url) }
+            }
+            .fileImporter(isPresented: $showVisionImporter,
+                          allowedContentTypes: [UTType(filenameExtension: "gguf") ?? .data]) { result in
+                handleImport(result) { url in visionService.importVisionFile(from: url) }
+            }
             .sheet(isPresented: $showFiles) {
                 FilesView()
+            }
+            .sheet(isPresented: $showReminders) {
+                RemindersView()
+            }
+            .sheet(isPresented: $showSongs) {
+                SongPlayerView()
+            }
+            .sheet(isPresented: $showToday) {
+                TodayView()
             }
             .alert("导入没成", isPresented: Binding(get: { importError != nil },
                                                     set: { if !$0 { importError = nil } })) {
@@ -187,6 +273,9 @@ struct SettingsView: View {
             .onAppear {
                 modelStore.refresh()
                 transcribeService.refresh()
+                coverModels.refresh()
+                visionService.refresh()
+                songLibrary.refresh()
                 lastMetrics = SpeedMetrics.load()
             }
         }

@@ -1,8 +1,11 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 
 /// Bottom input area: mic (real speech input, fills the draft,
-/// never auto-sends), quick draw (draws into the chat), browser
-/// (小电脑), capsule text field, send/stop button.
+/// never auto-sends), photo (send her a picture), quick draw
+/// (draws into the chat), browser (小电脑), web search,
+/// capsule text field, send/stop button.
 struct ComposerView: View {
     @EnvironmentObject private var theme: DayNightTheme
     @Binding var draft: String
@@ -11,9 +14,12 @@ struct ComposerView: View {
     let onStop: () -> Void
     let onQuickDraw: () -> Void
     let onBrowserTap: () -> Void
+    let onSearchTap: () -> Void
+    let onPhotoPicked: (UIImage) -> Void
 
     @StateObject private var speechInput = SpeechInputService()
     @State private var draftBeforeRecording = ""
+    @State private var photoItem: PhotosPickerItem?
 
     var body: some View {
         VStack(spacing: 6) {
@@ -48,6 +54,14 @@ struct ComposerView: View {
                 }
                 .accessibilityLabel("让她画一张")
 
+                PhotosPicker(selection: $photoItem, matching: .images) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 18))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("发图片给她")
+
                 Button(action: onBrowserTap) {
                     Image(systemName: "globe")
                         .font(.system(size: 18))
@@ -55,6 +69,14 @@ struct ComposerView: View {
                         .frame(width: 36, height: 36)
                 }
                 .accessibilityLabel("小电脑浏览器")
+
+                Button(action: onSearchTap) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 18))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("联网查证")
 
                 TextField("和莫栀说话", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
@@ -89,6 +111,16 @@ struct ComposerView: View {
         .onChange(of: speechInput.transcript) { _, transcript in
             guard speechInput.isRecording || !transcript.isEmpty else { return }
             draft = draftBeforeRecording + transcript
+        }
+        .onChange(of: photoItem) { _, item in
+            guard let item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let image = UIImage(data: data) {
+                    onPhotoPicked(image)
+                }
+                photoItem = nil
+            }
         }
     }
 

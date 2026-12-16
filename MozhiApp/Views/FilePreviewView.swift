@@ -11,6 +11,8 @@ struct FilePreviewView: View {
     @State private var content = ""
     @State private var isEditing = false
     @State private var loadError: String?
+    @State private var pdfURL: URL?
+    @State private var exportError: String?
 
     var body: some View {
         NavigationStack {
@@ -41,6 +43,19 @@ struct FilePreviewView: View {
                     .accessibilityLabel("分享导出")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let pdfURL {
+                        ShareLink(item: pdfURL) {
+                            Image(systemName: "doc.richtext")
+                        }
+                        .accessibilityLabel("分享 PDF")
+                    } else {
+                        Button {
+                            exportPDF()
+                        } label: {
+                            Image(systemName: "doc.richtext")
+                        }
+                        .accessibilityLabel("导出 PDF")
+                    }
                     Button(isEditing ? "保存" : "编辑") {
                         if isEditing {
                             _ = try? creationTools.writeDirect(name: file.name, content: content)
@@ -51,6 +66,24 @@ struct FilePreviewView: View {
                 }
             }
             .onAppear(perform: load)
+            .alert("导出没成", isPresented: Binding(get: { exportError != nil },
+                                                    set: { if !$0 { exportError = nil } })) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text(exportError ?? "")
+            }
+        }
+    }
+
+    private func exportPDF() {
+        if isEditing {
+            _ = try? creationTools.writeDirect(name: file.name, content: content)
+            isEditing = false
+        }
+        do {
+            pdfURL = try creationTools.exportPDF(file)
+        } catch {
+            exportError = error.localizedDescription
         }
     }
 

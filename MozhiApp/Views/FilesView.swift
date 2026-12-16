@@ -9,6 +9,7 @@ struct FilesView: View {
     @State private var selected: CreatedFile?
     @State private var showNewFile = false
     @State private var newFileName = ""
+    @State private var showToday = false
 
     var body: some View {
         NavigationStack {
@@ -53,9 +54,18 @@ struct FilesView: View {
                     }
                     .accessibilityLabel("新建文件")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showToday = true
+                    } label: {
+                        Image(systemName: "calendar")
+                    }
+                    .accessibilityLabel("今日")
                     Button("完成") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showToday) {
+                TodayView()
             }
             .alert("新建文件", isPresented: $showNewFile) {
                 TextField("文件名（如 购物清单.md）", text: $newFileName)
