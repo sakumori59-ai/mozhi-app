@@ -1,0 +1,23 @@
+{
+  "packVersion": 0,
+  "generatedAt": "2026-12-16T00:00:00Z",
+  "factCardVersion": "placeholder",
+  "coreCardVersion": "placeholder",
+  "examplesVersion": "placeholder",
+  "personaSummary": "Placeholder pack. The real memory pack is delivered via the user's private Drive sync folder and hot-swapped on first sync.",
+  "factCard": "",
+  "coreCard": "",
+  "examples": [],
+  "state": {
+    "moodDesc": "",
+    "bodyDesc": "",
+    "todayFocus": "",
+    "lastDream": ""
+  },
+  "sourceHashes": {
+    "factCardSha256": "",
+    "coreCardSha256": "",
+    "examplesSha256": ""
+  },
+  "checksum": "acebd6f354cf8bb308d44e6aba6fcd375f718dc835757e1085bb763800c95f74"
+}
