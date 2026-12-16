@@ -147,6 +147,26 @@ workflows:
   # fed on stdin, never argv. The signed profile expires in
   # 7 days (free-team limit); re-run this workflow to re-sign
   # and reinstall over the old app (data is preserved).
+  #
+  # Xcode GUI login step (added 2026-12-16): two Apple IDs
+  # were rejected by GSA with -23782 on this real Mac even
+  # though anisette V3 was OK - Apple appears to require the
+  # account to have signed in on a Mac (GUI) at least once.
+  # The "Xcode GUI account login" step therefore drives
+  # Xcode Settings -> Accounts via System Events before the
+  # altsign auth step, then re-runs `altsign-cli list` to
+  # test whether the GUI sign-in cleared the GSA block.
+  # Credentials reach AppleScript only through the process
+  # environment (`system attribute`), are pasted via the
+  # clipboard (cleared immediately), and never appear in
+  # argv or logs. The GUI attempt is capped at 180s and
+  # always ends with a classified GUI_CLASS /
+  # POST_GUI_GSA_CLASS verdict; on failure a single
+  # screenshot (build/gui-login/failure.png) is kept as an
+  # artifact for judging. Note: that screenshot may show
+  # the Apple ID email in the sign-in sheet (password
+  # fields render as dots); artifacts stay inside this
+  # Codemagic account.
   ios-sign-personal-team:
     name: Sign IPA (personal team)
     max_build_duration: 30
@@ -186,6 +206,452 @@ workflows:
           cd .altsign-cli && ./build.sh
           test -x ./altsign-cli
           ./altsign-cli --help | head -20
+      - name: Xcode GUI account login (clear GSA Mac sign-in block)
+        script: |
+          set -u
+          mkdir -p build/gui-login
+          export GUI_SHOT_DIR="$PWD/build/gui-login"
+          LOG=build-gui-login.log
+          : > "$LOG"
+          gui_class="not-run"
+          xcodebuild -version >>"$LOG" 2>&1 || true
+          sudo -n xcodebuild -license accept >/dev/null 2>&1 || true
+          perl -e 'alarm 60; exec @ARGV' xcodebuild -runFirstLaunch >>"$LOG" 2>&1 || true
+          # Preflight: System Events needs Accessibility (UI elements
+          # enabled) and Automation (Apple Events) permission.
+          ui_out="$(osascript -e 'tell application "System Events" to return UI elements enabled' 2>>"$LOG")"
+          ui_rc=$?
+          echo "preflight ui_rc=$ui_rc ui_enabled=$ui_out" >>"$LOG"
+          if [ "$ui_rc" -ne 0 ]; then
+            if grep -q -- "-1743" "$LOG"; then gui_class="automation-not-authorized"; else gui_class="gui-preflight-error"; fi
+          elif [ "$ui_out" != "true" ]; then
+            gui_class="accessibility-not-enabled"
+          fi
+          if [ "$gui_class" = "not-run" ]; then
+            cat > build/gui-login/gui-login.applescript <<'APPLESCRIPT_EOF'
+          -- Xcode GUI account login (Codemagic CI).
+          -- Credentials: read from process environment via
+          -- `system attribute` only. Never in argv, never in
+          -- this file, never logged. Password/Apple ID are
+          -- pasted via clipboard (cleared right after paste).
+          -- Output: `log` lines + final "GUI_RESULT: <class>".
+          -- On any failure one screenshot is saved to
+          -- $GUI_SHOT_DIR/failure.png for judging.
+          property appleID : ""
+          property applePW : ""
+          property tfaCode : ""
+          property shotDir : ""
+
+          on failShot()
+            try
+              do shell script "screencapture -x " & quoted form of (shotDir & "/failure.png")
+            end try
+          end failShot
+
+          on redactText(t)
+            if appleID is "" then return t
+            set AppleScript's text item delimiters to appleID
+            set parts to text items of t
+            set AppleScript's text item delimiters to "[apple-id]"
+            set t to parts as text
+            set AppleScript's text item delimiters to ""
+            return t
+          end redactText
+
+          on elText(el, propName)
+            try
+              tell application "System Events"
+                if propName is "name" then return (name of el) as text
+                if propName is "desc" then return (description of el) as text
+                if propName is "value" then return (value of el) as text
+                if propName is "class" then return (class of el) as text
+                if propName is "placeholder" then return (value of attribute "AXPlaceholderValue" of el) as text
+              end tell
+            on error
+              return ""
+            end try
+            return ""
+          end elText
+
+          on allEls(container)
+            try
+              tell application "System Events" to return entire contents of container
+            on error
+              return {}
+            end try
+          end allEls
+
+          on findButton(container, names)
+            repeat with el in my allEls(container)
+              if my elText(el, "class") is "button" then
+                set nm to my elText(el, "name")
+                set ds to my elText(el, "desc")
+                repeat with want in names
+                  if nm is (want as text) or ds contains (want as text) then return el
+                end repeat
+              end if
+            end repeat
+            return missing value
+          end findButton
+
+          on findFields(container)
+            set out to {}
+            repeat with el in my allEls(container)
+              if my elText(el, "class") is "text field" then set end of out to el
+            end repeat
+            return out
+          end findFields
+
+          on staticTexts(container)
+            set out to ""
+            repeat with el in my allEls(container)
+              if my elText(el, "class") is "static text" then
+                set v to my elText(el, "value")
+                if v is not "" then set out to out & " " & v
+              end if
+            end repeat
+            return out
+          end staticTexts
+
+          on clickEl(el)
+            try
+              tell application "System Events" to click el
+              return true
+            on error
+              return false
+            end try
+          end clickEl
+
+          on pasteInto(el, txt)
+            tell application "System Events"
+              try
+                click el
+              on error
+                try
+                  set focused of el to true
+                end try
+              end try
+            end tell
+            delay 0.3
+            set the clipboard to txt
+            tell application "System Events" to keystroke "v" using command down
+            delay 0.3
+            set the clipboard to ""
+          end pasteInto
+
+          on clickNamed(container, names)
+            set b to my findButton(container, names)
+            if b is missing value then return false
+            return my clickEl(b)
+          end clickNamed
+
+          on findSettingsWindow()
+            tell application "System Events"
+              tell process "Xcode"
+                repeat with w in windows
+                  try
+                    repeat with b in buttons of toolbar 1 of w
+                      if my elText(b, "name") is "Accounts" then return w
+                    end repeat
+                  end try
+                end repeat
+              end tell
+            end tell
+            return missing value
+          end findSettingsWindow
+
+          on run
+            set appleID to system attribute "APPLE_ID"
+            set applePW to system attribute "APPLE_PASSWORD"
+            set tfaCode to system attribute "TWO_FACTOR_CODE"
+            set shotDir to system attribute "GUI_SHOT_DIR"
+            if appleID is "" or applePW is "" then return "GUI_RESULT: env-missing"
+            tell application "System Events"
+              if not (UI elements enabled) then
+                my failShot()
+                return "GUI_RESULT: accessibility-not-enabled"
+              end if
+            end tell
+            -- Launch Xcode, wait for a window (60s).
+            tell application "Xcode" to activate
+            set ready to false
+            repeat 60 times
+              tell application "System Events"
+                if exists process "Xcode" then
+                  tell process "Xcode"
+                    if (count of windows) > 0 then set ready to true
+                  end tell
+                end if
+              end tell
+              if ready then exit repeat
+              delay 1
+            end repeat
+            if not ready then
+              my failShot()
+              return "GUI_RESULT: xcode-not-ready"
+            end if
+            log "GUI_STEP: xcode-launched ok"
+            -- Dismiss first-launch dialogs (license/components/welcome).
+            repeat 6 times
+              set clicked to false
+              tell application "System Events"
+                tell process "Xcode"
+                  repeat with w in windows
+                    if my clickNamed(w, {"Agree", "Install", "Continue", "Get Started"}) then set clicked to true
+                  end repeat
+                end tell
+              end tell
+              if not clicked then exit repeat
+              delay 2
+            end repeat
+            -- Open Settings (Cmd+,), find settings window (20s).
+            tell application "System Events"
+              tell process "Xcode"
+                set frontmost to true
+                keystroke "," using command down
+              end tell
+            end tell
+            set sw to missing value
+            repeat 20 times
+              set sw to my findSettingsWindow()
+              if sw is not missing value then exit repeat
+              delay 1
+            end repeat
+            if sw is missing value then
+              my failShot()
+              return "GUI_RESULT: element-not-found:settings-window"
+            end if
+            log "GUI_STEP: settings-open ok"
+            -- Click Accounts toolbar button.
+            set accClicked to false
+            tell application "System Events"
+              try
+                repeat with b in buttons of toolbar 1 of sw
+                  if my elText(b, "name") is "Accounts" then
+                    click b
+                    set accClicked to true
+                  end if
+                end repeat
+              end try
+            end tell
+            if not accClicked then
+              my failShot()
+              return "GUI_RESULT: element-not-found:accounts-button"
+            end if
+            delay 2
+            log "GUI_STEP: accounts-pane ok"
+            -- Click add-account control (15s poll).
+            set addClicked to false
+            repeat 15 times
+              if my clickNamed(sw, {"Add Apple Account", "Add an Apple Account", "Add Account", "Add an account", "+"}) then
+                set addClicked to true
+                exit repeat
+              end if
+              delay 1
+            end repeat
+            if not addClicked then
+              my failShot()
+              return "GUI_RESULT: element-not-found:add-button"
+            end if
+            -- Wait for sheet (15s).
+            set sheetEl to missing value
+            repeat 15 times
+              tell application "System Events"
+                try
+                  set sheetEl to sheet 1 of sw
+                end try
+              end tell
+              if sheetEl is not missing value then exit repeat
+              delay 1
+            end repeat
+            if sheetEl is missing value then
+              my failShot()
+              return "GUI_RESULT: element-not-found:add-sheet"
+            end if
+            log "GUI_STEP: add-sheet ok"
+            -- Account-type list: pick Apple ID row if present.
+            if (count of my findFields(sheetEl)) is 0 then
+              set rowClicked to false
+              repeat with el in my allEls(sheetEl)
+                if my elText(el, "class") is "row" then
+                  if my staticTexts(el) contains "Apple ID" then
+                    if my clickEl(el) then set rowClicked to true
+                  end if
+                end if
+              end repeat
+              if rowClicked then
+                delay 1
+                my clickNamed(sheetEl, {"Continue", "Next"})
+                delay 2
+              end if
+            end if
+            -- Apple ID field (20s poll; web sheet loads async).
+            set idField to missing value
+            repeat 20 times
+              set fs to my findFields(sheetEl)
+              if (count of fs) > 0 then
+                set idField to item 1 of fs
+                repeat with f in fs
+                  set ph to my elText(f, "placeholder") & " " & my elText(f, "desc")
+                  if ph contains "Email" or ph contains "Apple ID" or ph contains "Phone" then set idField to f
+                end repeat
+                exit repeat
+              end if
+              delay 1
+            end repeat
+            if idField is missing value then
+              my failShot()
+              return "GUI_RESULT: element-not-found:appleid-field"
+            end if
+            my pasteInto(idField, appleID)
+            if not my clickNamed(sheetEl, {"Continue", "Next", "Sign In"}) then
+              tell application "System Events" to keystroke return
+            end if
+            delay 3
+            log "GUI_STEP: appleid-submitted ok"
+            -- Password field (20s poll) or immediate rejection.
+            set pwField to missing value
+            repeat 20 times
+              set st to my staticTexts(sheetEl)
+              if st contains "incorrect" or st contains "not correct" or st contains "Verification Failed" or st contains "locked" then
+                log "GUI_ERROR_TEXT: " & my redactText(st)
+                my failShot()
+                return "GUI_RESULT: signin-rejected"
+              end if
+              set fs to my findFields(sheetEl)
+              repeat with f in fs
+                set ph to my elText(f, "placeholder") & " " & my elText(f, "desc") & " " & my elText(f, "name")
+                if ph contains "Password" then set pwField to f
+              end repeat
+              if pwField is missing value and (count of fs) > 0 then set pwField to item 1 of fs
+              if pwField is not missing value then exit repeat
+              delay 1
+            end repeat
+            if pwField is missing value then
+              my failShot()
+              return "GUI_RESULT: element-not-found:password-field"
+            end if
+            my pasteInto(pwField, applePW)
+            if not my clickNamed(sheetEl, {"Sign In", "Continue", "Next"}) then
+              tell application "System Events" to keystroke return
+            end if
+            delay 3
+            log "GUI_STEP: password-submitted ok"
+            -- Post-submit: success / 2FA / rejection (30s poll).
+            repeat 30 times
+              set sheetGone to false
+              tell application "System Events"
+                try
+                  set probe to sheet 1 of sw
+                on error
+                  set sheetGone to true
+                end try
+              end tell
+              if sheetGone then
+                set st2 to my staticTexts(sw)
+                if st2 contains "Personal Team" or st2 contains appleID then
+                  log "GUI_STEP: account-visible ok"
+                  return "GUI_RESULT: ok"
+                end if
+              else
+                set st to my staticTexts(sheetEl)
+                if st contains "incorrect" or st contains "not correct" or st contains "Verification Failed" or st contains "locked" then
+                  log "GUI_ERROR_TEXT: " & my redactText(st)
+                  my failShot()
+                  return "GUI_RESULT: signin-rejected"
+                end if
+                if st contains "Verification Code" or st contains "Enter the code" or st contains "two-factor" then
+                  if (length of tfaCode) is 6 then
+                    set fs to my findFields(sheetEl)
+                    if (count of fs) > 0 then
+                      my clickEl(item 1 of fs)
+                      tell application "System Events" to keystroke tfaCode
+                      delay 2
+                      my clickNamed(sheetEl, {"Continue", "Trust", "Verify", "Sign In"})
+                      log "GUI_STEP: 2fa-submitted ok"
+                    end if
+                  else
+                    my failShot()
+                    return "GUI_RESULT: 2fa-required-no-code"
+                  end if
+                end if
+                my clickNamed(sheetEl, {"Trust", "Continue"})
+              end if
+              delay 1
+            end repeat
+            my failShot()
+            return "GUI_RESULT: element-not-found:post-submit"
+          end run
+          APPLESCRIPT_EOF
+            grep -q 'system attribute "APPLE_PASSWORD"' build/gui-login/gui-login.applescript || gui_class="script-missing-env-read"
+          fi
+          if [ "$gui_class" = "not-run" ]; then
+            perl -e 'alarm 180; exec @ARGV' osascript build/gui-login/gui-login.applescript >>"$LOG" 2>&1
+            gui_rc=$?
+            echo "osascript exit code: $gui_rc" >>"$LOG"
+            result_line="$(grep -o 'GUI_RESULT: [^ ]*' "$LOG" | tail -1 || true)"
+            if [ "$gui_rc" -eq 142 ]; then
+              gui_class="timeout-180s"
+              screencapture -x build/gui-login/failure.png >>"$LOG" 2>&1 || true
+            elif [ -n "$result_line" ]; then
+              gui_class="${result_line#GUI_RESULT: }"
+              [ "$gui_class" = "ok" ] && gui_class="gui-login-ok"
+            elif grep -q -- "-1743" "$LOG"; then
+              gui_class="automation-not-authorized"
+            elif grep -q -- "-25211" "$LOG"; then
+              gui_class="accessibility-not-enabled"
+            else
+              gui_class="gui-script-error"
+            fi
+          fi
+          # Redact credentials from text logs (values via env, not argv).
+          for f in "$LOG"; do
+            perl -i -pe 'BEGIN{$p=$ENV{APPLE_PASSWORD}//"";$i=$ENV{APPLE_ID}//""} s/\Q$p\E/[redacted-password]/g if length $p; s/\Q$i\E/[redacted-apple-id]/g if length $i' "$f" || true
+          done
+          echo "GUI_CLASS: $gui_class"
+          tail -30 "$LOG"
+          # Team IDs Xcode now knows (IDs only, no credentials).
+          if [ "$gui_class" = "gui-login-ok" ]; then
+            echo "XCODE_TEAM_IDS: $(defaults read com.apple.dt.Xcode IDEProvisioningTeamIdentifiers 2>/dev/null | grep -oE '"[A-Z0-9]{10}"' | tr -d '"' | sort -u | tr '\n' ' ')"
+          fi
+          osascript -e 'tell application "Xcode" to quit' >/dev/null 2>&1 || true
+          # Re-run altsign auth: did the GUI sign-in clear GSA?
+          cd .altsign-cli
+          if [ -n "${TWO_FACTOR_CODE:-}" ]; then
+            printf '%s\n%s\n' "$APPLE_PASSWORD" "$TWO_FACTOR_CODE" > .auth-input
+          else
+            printf '%s\n' "$APPLE_PASSWORD" > .auth-input
+          fi
+          perl -e 'alarm 60; exec @ARGV' ./altsign-cli list --apple-id "$APPLE_ID" < .auth-input > ../build-gui-auth.log 2>&1
+          auth_rc=$?
+          if [ "$auth_rc" -ne 0 ] && [ "$gui_class" = "gui-login-ok" ]; then
+            echo "post-GUI auth failed once; waiting 20s and retrying (flag propagation)"
+            sleep 20
+            perl -e 'alarm 60; exec @ARGV' ./altsign-cli list --apple-id "$APPLE_ID" < .auth-input >> ../build-gui-auth.log 2>&1
+            auth_rc=$?
+          fi
+          rm -f .auth-input
+          cd ..
+          perl -i -pe 'BEGIN{$p=$ENV{APPLE_PASSWORD}//"";$i=$ENV{APPLE_ID}//""} s/\Q$p\E/[redacted-password]/g if length $p; s/\Q$i\E/[redacted-apple-id]/g if length $i' build-gui-auth.log || true
+          echo "post-GUI altsign list exit code: $auth_rc"
+          if grep -q -- "-23783" build-gui-auth.log; then gsa_class="-23783 account still requires a Mac sign-in"
+          elif grep -q -- "-23782" build-gui-auth.log; then gsa_class="-23782 GSA rejected the sign-in identity"
+          elif grep -qiE "two.factor|verification code|2FA" build-gui-auth.log; then gsa_class="2FA required or code rejected"
+          elif grep -q "503" build-gui-auth.log; then gsa_class="503 Apple edge/rate limit"
+          elif [ "$auth_rc" -eq 0 ]; then gsa_class="authenticated"
+          else gsa_class="other failure (see build-gui-auth.log artifact)"; fi
+          echo "POST_GUI_GSA_CLASS: $gsa_class"
+          tail -20 build-gui-auth.log
+          if [ "$auth_rc" -eq 0 ]; then
+            echo "GUI_LOGIN_VERDICT: authenticated (GUI sign-in cleared GSA, or auth passes now)"
+            exit 0
+          fi
+          if [ "$gui_class" = "gui-login-ok" ]; then
+            echo "GUI_LOGIN_VERDICT: gui-ok-but-gsa-still-blocked (next: xcodebuild automatic signing with XCODE_TEAM_IDS, PC iPASide, or paid account)"
+          else
+            echo "GUI_LOGIN_VERDICT: gui-failed ($gui_class; see failure.png + build-gui-login.log)"
+          fi
+          exit 1
       - name: Authenticate with Apple ID (early, 2FA code is time-sensitive)
         script: |
           set -u
@@ -290,3 +756,7 @@ workflows:
       - build/MozhiApp-signed.ipa
       - build-auth.log
       - build-sign.log
+      - build-gui-login.log
+      - build-gui-auth.log
+      - build/gui-login/failure.png
+      - build/gui-login/gui-login.applescript
