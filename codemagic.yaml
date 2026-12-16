@@ -155,6 +155,8 @@ workflows:
     # and a time-sensitive 2FA code, so it must never fire
     # on push.
     environment:
+      groups:
+        - default
       vars:
         ALTSIGN_REPO: "https://github.com/xhzq233/altsign-cli.git"
     scripts:
