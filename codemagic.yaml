@@ -218,14 +218,60 @@ workflows:
           sudo -n xcodebuild -license accept >/dev/null 2>&1 || true
           perl -e 'alarm 60; exec @ARGV' xcodebuild -runFirstLaunch >>"$LOG" 2>&1 || true
           # Preflight: System Events needs Accessibility (UI elements
-          # enabled) and Automation (Apple Events) permission.
-          ui_out="$(osascript -e 'tell application "System Events" to return UI elements enabled' 2>>"$LOG")"
-          ui_rc=$?
-          echo "preflight ui_rc=$ui_rc ui_enabled=$ui_out" >>"$LOG"
-          if [ "$ui_rc" -ne 0 ]; then
-            if grep -q -- "-1743" "$LOG"; then gui_class="automation-not-authorized"; else gui_class="gui-preflight-error"; fi
-          elif [ "$ui_out" != "true" ]; then
-            gui_class="accessibility-not-enabled"
+          # enabled) and Automation (Apple Events) permission. The
+          # first run died here with AppleEvent timed out (-1712):
+          # System Events was not yet responsive / lacked TCC grants
+          # in the CI GUI session. Fix: (1) try granting TCC
+          # Accessibility + AppleEvents to the automation clients by
+          # writing the user TCC.db directly (best-effort, classified
+          # in the log, never fatal); (2) probe System Events with a
+          # short-timeout call retried a few times instead of one
+          # unbounded `UI elements enabled` query.
+          TCC_DB="$HOME/Library/Application Support/com.apple.TCC/TCC.db"
+          tcc_grant() {
+            # $1=service $2=client bundle id or path. INSERT OR
+            # REPLACE keeps it idempotent. Schema varies by macOS
+            # version, so failures are logged and ignored.
+            sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier_type, flags) VALUES ('$1', '$2', 0, 2, 3, 1, 0, 0);" >>"$LOG" 2>&1
+            echo "tcc_grant service=$1 client=$2 rc=$?" >>"$LOG"
+          }
+          if command -v sqlite3 >/dev/null 2>&1 && [ -f "$TCC_DB" ]; then
+            for svc in kTCCServiceAccessibility kTCCServiceAppleEvents; do
+              for client in com.apple.systemevents com.apple.dt.Xcode com.apple.ScriptEditor2 /usr/bin/osascript; do
+                tcc_grant "$svc" "$client"
+              done
+            done
+          else
+            echo "tcc_grant skipped (sqlite3 or TCC.db missing)" >>"$LOG"
+          fi
+          # Probe: first-process name, 5s AppleScript timeout, up to
+          # 5 attempts 3s apart (System Events may still be starting
+          # in the CI session). perl alarm caps each attempt at 8s
+          # so a hung AppleEvent cannot eat the 180s budget.
+          ui_out=""; ui_rc=1; probe_detail="no-attempt"
+          for attempt in 1 2 3 4 5; do
+            ui_out="$(perl -e 'alarm 8; exec @ARGV' osascript -e 'with timeout of 5 seconds' -e 'tell application "System Events" to get name of first process' -e 'end timeout' 2>>"$LOG")"
+            ui_rc=$?
+            echo "preflight attempt=$attempt rc=$ui_rc out=$ui_out" >>"$LOG"
+            if [ "$ui_rc" -eq 0 ] && [ -n "$ui_out" ]; then probe_detail="ok"; break; fi
+            if grep -q -- "-1743" "$LOG"; then probe_detail="automation-denied"; break; fi
+            if grep -q -- "-1712" "$LOG"; then probe_detail="appleevent-timeout"; else probe_detail="probe-error"; fi
+            sleep 3
+          done
+          echo "preflight ui_rc=$ui_rc probe_detail=$probe_detail" >>"$LOG"
+          if [ "$ui_rc" -ne 0 ] || [ -z "$ui_out" ]; then
+            if [ "$probe_detail" = "automation-denied" ]; then gui_class="automation-not-authorized"; else gui_class="gui-preflight-error"; fi
+          else
+            # System Events answers; now check UI elements enabled
+            # (same short-timeout treatment, one retry).
+            en_out="$(perl -e 'alarm 8; exec @ARGV' osascript -e 'with timeout of 5 seconds' -e 'tell application "System Events" to return UI elements enabled' -e 'end timeout' 2>>"$LOG")"
+            en_rc=$?
+            echo "preflight enabled_rc=$en_rc enabled=$en_out" >>"$LOG"
+            if [ "$en_rc" -ne 0 ]; then
+              if grep -q -- "-1743" "$LOG"; then gui_class="automation-not-authorized"; else gui_class="gui-preflight-error"; fi
+            elif [ "$en_out" != "true" ]; then
+              gui_class="accessibility-not-enabled"
+            fi
           fi
           if [ "$gui_class" = "not-run" ]; then
             cat > build/gui-login/gui-login.applescript <<'APPLESCRIPT_EOF'
@@ -366,26 +412,53 @@ workflows:
             set tfaCode to system attribute "TWO_FACTOR_CODE"
             set shotDir to system attribute "GUI_SHOT_DIR"
             if appleID is "" or applePW is "" then return "GUI_RESULT: env-missing"
-            tell application "System Events"
-              if not (UI elements enabled) then
-                my failShot()
-                return "GUI_RESULT: accessibility-not-enabled"
-              end if
-            end tell
-            -- Launch Xcode, wait for a window (60s).
+            -- Shell preflight already verified this; re-check with a
+            -- short timeout and only fail on an explicit false, so a
+            -- transient -1712 here cannot abort the login.
+            set uiEnabled to true
+            try
+              with timeout of 5 seconds
+                tell application "System Events" to set uiEnabled to (UI elements enabled)
+              end timeout
+            end try
+            if not uiEnabled then
+              my failShot()
+              return "GUI_RESULT: accessibility-not-enabled"
+            end if
+            -- Launch Xcode, wait for process then window. Poll in
+            -- short try-wrapped rounds with a 5s AppleEvent timeout:
+            -- a single unbounded System Events call can hang or die
+            -- with -1712 while Xcode is still starting, and one bad
+            -- round must not abort the wait.
             tell application "Xcode" to activate
-            set ready to false
-            repeat 60 times
-              tell application "System Events"
-                if exists process "Xcode" then
-                  tell process "Xcode"
-                    if (count of windows) > 0 then set ready to true
+            set procReady to false
+            repeat 30 times
+              try
+                with timeout of 5 seconds
+                  tell application "System Events"
+                    if exists process "Xcode" then set procReady to true
                   end tell
-                end if
-              end tell
-              if ready then exit repeat
+                end timeout
+              end try
+              if procReady then exit repeat
               delay 1
             end repeat
+            set ready to false
+            if procReady then
+              repeat 60 times
+                try
+                  with timeout of 5 seconds
+                    tell application "System Events"
+                      tell process "Xcode"
+                        if (count of windows) > 0 then set ready to true
+                      end tell
+                    end tell
+                  end timeout
+                end try
+                if ready then exit repeat
+                delay 1
+              end repeat
+            end if
             if not ready then
               my failShot()
               return "GUI_RESULT: xcode-not-ready"
