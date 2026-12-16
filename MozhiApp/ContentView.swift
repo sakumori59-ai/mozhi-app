@@ -2,24 +2,40 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject private var theme: DayNightTheme
+    @EnvironmentObject private var speechOutput: SpeechOutputService
     @State private var showSettings = false
     @State private var showDrawPage = false
+    @State private var showBrowserPage = false
+    @State private var showFiles = false
 
     var body: some View {
         NavigationStack {
-            ChatView(showDrawPage: $showDrawPage)
+            ChatView(showBrowserPage: $showBrowserPage)
                 .navigationTitle("莫栀")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
+                    ToolbarItemGroup(placement: .topBarLeading) {
                         Button {
                             showDrawPage = true
                         } label: {
                             Image(systemName: "paintbrush")
                         }
                         .accessibilityLabel("画图页")
+                        Button {
+                            showFiles = true
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .accessibilityLabel("我的文件")
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            speechOutput.isEnabled.toggle()
+                        } label: {
+                            Image(systemName: speechOutput.isEnabled
+                                  ? "speaker.wave.2.fill" : "speaker.slash")
+                        }
+                        .accessibilityLabel(speechOutput.isEnabled ? "关掉朗读" : "打开朗读")
                         Button {
                             showSettings = true
                         } label: {
@@ -34,6 +50,12 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showDrawPage) {
             DrawView()
+        }
+        .sheet(isPresented: $showFiles) {
+            FilesView()
+        }
+        .fullScreenCover(isPresented: $showBrowserPage) {
+            BrowserView()
         }
         .background(theme.background.ignoresSafeArea())
     }
