@@ -11,6 +11,8 @@ struct MozhiApp: App {
     @StateObject private var searchTool = WebSearchTool.shared
     @StateObject private var visionService = VisionService.shared
     @StateObject private var songLibrary = SongLibrary.shared
+    @StateObject private var coverService = CoverService.shared
+    @StateObject private var coverModels = CoverModelStore.shared
     @StateObject private var theme = DayNightTheme()
 
     var body: some Scene {
@@ -25,6 +27,8 @@ struct MozhiApp: App {
                 .environmentObject(searchTool)
                 .environmentObject(visionService)
                 .environmentObject(songLibrary)
+                .environmentObject(coverService)
+                .environmentObject(coverModels)
                 .environmentObject(theme)
                 .preferredColorScheme(theme.colorScheme)
                 .onAppear {
