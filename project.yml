@@ -11,14 +11,19 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.2.1"
+    CURRENT_PROJECT_VERSION: "3"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
 packages:
   llama:
     url: https://github.com/ggml-org/llama.cpp
+    branch: master
+  # On-device transcription for the in-app browser's
+  #「听听在说什么」(capture video audio -> whisper -> text).
+  whisper:
+    url: https://github.com/ggml-org/whisper.cpp
     branch: master
 
 targets:
@@ -32,6 +37,7 @@ targets:
       - path: MozhiApp
     dependencies:
       - package: llama
+      - package: whisper
       - framework: AVFoundation.framework
       - framework: Speech.framework
     settings:
