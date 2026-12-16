@@ -117,6 +117,15 @@ final class SpeechInputService: ObservableObject {
     }
 
     private func requestMicPermission() async -> Bool {
-        await AVAudioApplication.shared.requestRecordPermission()
+        // AVAudioApplication.requestRecordPermission is a class
+        // method (iOS 17+); calling it on .shared is a compile
+        // error. The completion may fire off the main thread,
+        // but resuming the continuation returns execution to
+        // this @MainActor class, so state updates stay on main.
+        await withCheckedContinuation { cont in
+            AVAudioApplication.requestRecordPermission { granted in
+                cont.resume(returning: granted)
+            }
+        }
     }
 }
