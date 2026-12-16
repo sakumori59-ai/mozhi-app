@@ -80,12 +80,12 @@ targets:
         link: false
       - target: WhisperBridge
         embed: true
-      - framework: AVFoundation.framework
-      - framework: Speech.framework
+      - sdk: AVFoundation.framework
+      - sdk: Speech.framework
       # Cover conversion: Demucs + RVC CoreML models, vDSP
       # index retrieval.
-      - framework: CoreML.framework
-      - framework: Accelerate.framework
+      - sdk: CoreML.framework
+      - sdk: Accelerate.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mozhi.app
