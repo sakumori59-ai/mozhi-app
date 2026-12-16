@@ -1,5 +1,66 @@
 import Foundation
+import CryptoKit
 import llama
+
+/// Speed tier (Settings > 反应速度). Fast prefers a Q4 model file
+/// when several are imported and caps bubble reactions at 80
+/// tokens; balanced keeps the selected model and allows 120.
+/// Chat replies keep the round-33 budget in both tiers.
+enum SpeedTier: String, CaseIterable {
+    case fast
+    case balanced
+
+    static let defaultsKey = "speedTier"
+
+    static var current: SpeedTier {
+        SpeedTier(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .fast
+    }
+
+    var reactionMaxTokens: Int {
+        switch self {
+        case .fast: return 80
+        case .balanced: return 120
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .fast: return "快"
+        case .balanced: return "均衡"
+        }
+    }
+}
+
+/// One generation's measured timings (speed layer). Written by
+/// the engine after every generation and read by Settings >
+/// 速度实测. Values are always measured on device, never seeded.
+struct SpeedMetrics: Codable, Equatable {
+    var mode: String            // "聊天" / "气泡反应"
+    var prefillMs: Double       // cache restore + tail prefill
+    var firstTokenMs: Double    // generation start -> first yield
+    var tokensPerSecond: Double
+    var promptTokens: Int
+    var generatedTokens: Int
+    var prefixCacheHit: Bool
+    var recordedAt: Date
+
+    private static let defaultsKey = "speedMetrics.last"
+
+    func save() {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    static func load() -> SpeedMetrics? {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(SpeedMetrics.self, from: data)
+    }
+}
 
 /// Generation parameters, mirrored from the PC final configuration
 /// (round 33): temp 0.7, rep_pen 1.05, amount_gen 448, broad3 stops.
@@ -15,6 +76,7 @@ struct GenerationParams {
     var contextSize: Int = 8192
     var stopStrings: [String] = ["（", "(", "我……一直", "我一直在", "我都在", "求你", "\n\n"]
     var seed: UInt32 = 0   // 0 = random
+    var isReaction = false
 
     /// Retry escalation (PC proxy v2.6): bigger budget, new seed.
     func escalated(level: Int) -> GenerationParams {
@@ -22,6 +84,14 @@ struct GenerationParams {
         copy.maxTokens = level == 1 ? 512 : 640
         copy.seed = UInt32.random(in: 1...UInt32.max)
         return copy
+    }
+
+    /// Co-browsing bubble reaction: short cap, same sampling.
+    static func reaction(tier: SpeedTier) -> GenerationParams {
+        var params = GenerationParams()
+        params.maxTokens = tier.reactionMaxTokens
+        params.isReaction = true
+        return params
     }
 }
 
@@ -52,12 +122,21 @@ protocol ChatEngine: AnyObject {
     /// ThinkFilter on the accumulated text; the UI only ever shows
     /// the post-think spoken part (hidden-thinking presentation).
     func generate(prompt: String, params: GenerationParams) -> AsyncThrowingStream<String, Error>
+    /// Split-prompt generation: the engine may serve the static
+    /// prefix from its KV cache and prefill only the tail.
+    func generate(parts: PromptBuilder.PromptParts, params: GenerationParams) -> AsyncThrowingStream<String, Error>
     /// Ask an in-flight generation to stop at the next token.
     func cancelGeneration()
+    /// Timings of the most recent generation (nil before the first).
+    var lastMetrics: SpeedMetrics? { get }
 }
 
 extension ChatEngine {
     func cancelGeneration() {}
+    var lastMetrics: SpeedMetrics? { nil }
+    func generate(parts: PromptBuilder.PromptParts, params: GenerationParams) -> AsyncThrowingStream<String, Error> {
+        generate(prompt: parts.full, params: params)
+    }
 }
 
 /// Placeholder engine used when no model file is imported yet.
@@ -113,6 +192,20 @@ final class LlamaEngine: ChatEngine {
     private var cancelled = false
 
     private(set) var isModelLoaded = false
+    private(set) var lastMetrics: SpeedMetrics?
+
+    /// Prefix KV cache (speed layer): the static prompt prefix
+    /// (system + examples) is prefilled once; its seq-0 state is
+    /// kept in memory and mirrored to Documents/Cache so a cold
+    /// start skips the big prefill too. Keyed by SHA-256 of
+    /// model path + prefix text, so a memory-pack change (which
+    /// changes the prefix text) rebuilds automatically.
+    private struct PrefixCache {
+        let key: String
+        let tokens: [llama_token]
+        let stateData: Data
+    }
+    private var prefixCache: PrefixCache?
 
     deinit {
         if let context { llama_free(context) }
@@ -138,7 +231,19 @@ final class LlamaEngine: ChatEngine {
     }
 
     func loadModelIfNeeded() async throws {
-        guard let url = await ModelStore.shared.currentModelURL else {
+        // Fast tier prefers a Q4 file when several models are
+        // imported (Q4 decodes faster than Q6; the Settings copy
+        // labels the ~30% figure as an estimate until measured).
+        let url: URL?
+        if SpeedTier.current == .fast,
+           let q4 = await ModelStore.shared.models.first(where: {
+               $0.name.uppercased().contains("Q4")
+           }) {
+            url = q4.url
+        } else {
+            url = await ModelStore.shared.currentModelURL
+        }
+        guard let url else {
             throw EngineError.modelNotInstalled
         }
         if isModelLoaded, loadedModelPath == url.path {
@@ -185,10 +290,16 @@ final class LlamaEngine: ChatEngine {
         }
         context = ctx
         loadedModelPath = url.path
+        prefixCache = nil
         isModelLoaded = true
     }
 
     func generate(prompt: String, params: GenerationParams) -> AsyncThrowingStream<String, Error> {
+        generate(parts: PromptBuilder.PromptParts(staticPrefix: "", dynamicTail: prompt),
+                 params: params)
+    }
+
+    func generate(parts: PromptBuilder.PromptParts, params: GenerationParams) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             continuation.onTermination = { [weak self] _ in
                 self?.cancelGeneration()
@@ -196,7 +307,7 @@ final class LlamaEngine: ChatEngine {
             queue.async { [self] in
                 resetCancel()
                 do {
-                    try runGeneration(prompt: prompt, params: params, continuation: continuation)
+                    try runGeneration(parts: parts, params: params, continuation: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -205,38 +316,45 @@ final class LlamaEngine: ChatEngine {
         }
     }
 
-    /// Runs on `queue`. Prefills in n_batch chunks, then samples
-    /// token by token, yielding decoded UTF-8 increments.
-    private func runGeneration(prompt: String,
+    /// Runs on `queue`. Serves the static prefix from the KV
+    /// cache when possible, prefills the tail in n_batch chunks,
+    /// then samples token by token, yielding decoded UTF-8
+    /// increments. Every exit path leaves the context in a state
+    /// the next generation fully resets (memory clear + prefix
+    /// restore), so cancelling mid-generation never poisons the
+    /// next turn.
+    private func runGeneration(parts: PromptBuilder.PromptParts,
                                params: GenerationParams,
                                continuation: AsyncThrowingStream<String, Error>.Continuation) throws {
         guard model != nil, let context, let vocab else {
             throw EngineError.modelNotInstalled
         }
+        let generationStart = DispatchTime.now().uptimeNanoseconds
 
-        llama_memory_clear(llama_get_memory(context), true)
-
-        let promptTokens = try tokenize(prompt)
-        guard !promptTokens.isEmpty else {
+        let prefixTokens = parts.staticPrefix.isEmpty ? [] : try tokenize(parts.staticPrefix)
+        let tailTokens = try tokenize(parts.dynamicTail)
+        guard !prefixTokens.isEmpty || !tailTokens.isEmpty else {
             throw EngineError.generationFailed("提示词 tokenize 为空")
         }
 
-        let batchSize = 512
-        var offset = 0
-        while offset < promptTokens.count {
-            if isCancelled { return }
-            let end = min(offset + batchSize, promptTokens.count)
-            var chunk = Array(promptTokens[offset..<end])
-            let rc = chunk.withUnsafeMutableBufferPointer { buf -> Int32 in
-                let batch = llama_batch_get_one(buf.baseAddress, Int32(buf.count))
-                return llama_decode(context, batch)
+        // Prefill: restore the cached prefix state when the key
+        // matches; otherwise prefill the prefix and cache it.
+        // Any cache failure falls back to a plain full prefill.
+        var cacheHit = false
+        llama_memory_clear(llama_get_memory(context), true)
+        if !prefixTokens.isEmpty {
+            let key = prefixCacheKey(prefixText: parts.staticPrefix)
+            if restorePrefixState(key: key, expectedTokens: prefixTokens) {
+                cacheHit = true
+            } else {
+                try prefill(tokens: prefixTokens)
+                storePrefixState(key: key, tokens: prefixTokens)
             }
-            guard rc == 0 else {
-                throw EngineError.generationFailed("prefill 失败（code \(rc)）")
-            }
-            offset = end
         }
+        try prefill(tokens: tailTokens)
+        let prefillMs = Double(DispatchTime.now().uptimeNanoseconds - generationStart) / 1_000_000
 
+        let promptTokens = prefixTokens + tailTokens
         var rng = SplitMix64(seed: params.seed == 0
                                ? UInt64.random(in: UInt64.min...UInt64.max)
                                : UInt64(params.seed))
@@ -244,13 +362,32 @@ final class LlamaEngine: ChatEngine {
         var pendingBytes: [UInt8] = []
         var emittedText = ""
         var yieldedCount = 0
+        var generatedTokens = 0
+        var firstTokenMs: Double?
+        var decodeStart: UInt64?
         // PC proxy v2.6 removes "\n\n" from the stop list so the
         // think block is never cut mid-paragraph; sentence closing
         // is ThinkFilter's job.
         let effectiveStops = params.stopStrings.filter { $0 != "\n\n" }
 
+        func finishMetrics() {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let decodeSeconds = decodeStart.map { Double(now - $0) / 1_000_000_000 } ?? 0
+            let metrics = SpeedMetrics(
+                mode: params.isReaction ? "气泡反应" : "聊天",
+                prefillMs: prefillMs,
+                firstTokenMs: firstTokenMs ?? Double(now - generationStart) / 1_000_000,
+                tokensPerSecond: decodeSeconds > 0 ? Double(generatedTokens) / decodeSeconds : 0,
+                promptTokens: promptTokens.count,
+                generatedTokens: generatedTokens,
+                prefixCacheHit: cacheHit,
+                recordedAt: Date())
+            lastMetrics = metrics
+            metrics.save()
+        }
+
         for _ in 0..<params.maxTokens {
-            if isCancelled { return }
+            if isCancelled { finishMetrics(); return }
             guard let logitsPtr = llama_get_logits_ith(context, -1) else {
                 throw EngineError.generationFailed("拿不到 logits")
             }
@@ -259,6 +396,8 @@ final class LlamaEngine: ChatEngine {
             let token = sample(logits: logits, history: historyTokens, params: params, rng: &rng)
             if llama_vocab_is_eog(vocab, token) { break }
             historyTokens.append(token)
+            generatedTokens += 1
+            if decodeStart == nil { decodeStart = DispatchTime.now().uptimeNanoseconds }
 
             pendingBytes.append(contentsOf: pieceBytes(for: token))
             let (decoded, consumed) = decodeUTF8Prefix(pendingBytes)
@@ -269,10 +408,17 @@ final class LlamaEngine: ChatEngine {
                     let keep = String(emittedText[..<cut])
                     if keep.count > yieldedCount {
                         continuation.yield(String(keep.dropFirst(yieldedCount)))
+                        if firstTokenMs == nil {
+                            firstTokenMs = Double(DispatchTime.now().uptimeNanoseconds - generationStart) / 1_000_000
+                        }
                     }
+                    finishMetrics()
                     return
                 }
                 continuation.yield(decoded)
+                if firstTokenMs == nil {
+                    firstTokenMs = Double(DispatchTime.now().uptimeNanoseconds - generationStart) / 1_000_000
+                }
                 yieldedCount += decoded.count
             }
 
@@ -285,6 +431,121 @@ final class LlamaEngine: ChatEngine {
                 throw EngineError.generationFailed("decode 失败（code \(rc)）")
             }
         }
+        finishMetrics()
+    }
+
+    /// Prefills tokens in n_batch chunks. Runs on `queue`.
+    private func prefill(tokens: [llama_token]) throws {
+        guard let context else { throw EngineError.modelNotInstalled }
+        let batchSize = 512
+        var offset = 0
+        while offset < tokens.count {
+            if isCancelled { return }
+            let end = min(offset + batchSize, tokens.count)
+            var chunk = Array(tokens[offset..<end])
+            let rc = chunk.withUnsafeMutableBufferPointer { buf -> Int32 in
+                let batch = llama_batch_get_one(buf.baseAddress, Int32(buf.count))
+                return llama_decode(context, batch)
+            }
+            guard rc == 0 else {
+                throw EngineError.generationFailed("prefill 失败（code \(rc)）")
+            }
+            offset = end
+        }
+    }
+
+    // MARK: - Prefix KV cache
+
+    private func prefixCacheKey(prefixText: String) -> String {
+        let material = (loadedModelPath ?? "") + "\n" + prefixText
+        let digest = SHA256.hash(data: Data(material.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func prefixCacheFileURL(key: String) -> URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = documents.appendingPathComponent("Cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("prefix-\(key.prefix(16)).bin")
+    }
+
+    /// Restores the cached seq-0 state for `key`. Tries memory
+    /// first, then the state file. Returns false (caller then
+    /// prefills) on any mismatch or failure.
+    private func restorePrefixState(key: String, expectedTokens: [llama_token]) -> Bool {
+        guard let context else { return false }
+        if let prefixCache, prefixCache.key == key,
+           prefixCache.tokens == expectedTokens {
+            return setStateData(prefixCache.stateData)
+        }
+        // Cold start: load the state file, verify its token list
+        // matches the prefix we just tokenized, then keep the
+        // state bytes in memory for later turns.
+        let url = prefixCacheFileURL(key: key)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        var loadedTokens = [llama_token](repeating: 0, count: expectedTokens.count)
+        var loadedCount: Int = 0
+        let ok = loadedTokens.withUnsafeMutableBufferPointer { buf -> Bool in
+            llama_state_seq_load_file(context, url.path, 0,
+                                      buf.baseAddress, buf.count, &loadedCount)
+        }
+        guard ok, loadedCount == expectedTokens.count,
+              loadedTokens == expectedTokens else {
+            llama_memory_clear(llama_get_memory(context), true)
+            return false
+        }
+        if let data = currentStateData() {
+            prefixCache = PrefixCache(key: key, tokens: expectedTokens, stateData: data)
+        }
+        return true
+    }
+
+    /// Captures the current seq-0 state (just after prefix
+    /// prefill) into memory and the state file. Best effort:
+    /// failures only cost speed, never correctness.
+    private func storePrefixState(key: String, tokens: [llama_token]) {
+        guard let context else { return }
+        guard let data = currentStateData() else { return }
+        prefixCache = PrefixCache(key: key, tokens: tokens, stateData: data)
+        let fileURL = prefixCacheFileURL(key: key)
+        var mutableTokens = tokens
+        _ = mutableTokens.withUnsafeMutableBufferPointer { buf -> Bool in
+            llama_state_seq_save_file(context, fileURL.path, 0,
+                                      buf.baseAddress, buf.count)
+        }
+        // Keep only the current prefix state file (each is large).
+        let dir = fileURL.deletingLastPathComponent()
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for file in files where file.lastPathComponent.hasPrefix("prefix-") && file != fileURL {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    private func currentStateData() -> Data? {
+        guard let context else { return nil }
+        let size = llama_state_seq_get_size(context, 0)
+        guard size > 0 else { return nil }
+        var data = Data(count: size)
+        let written = data.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return llama_state_seq_get_data(context, base.assumingMemoryBound(to: UInt8.self), size, 0)
+        }
+        guard written == size else { return nil }
+        return data
+    }
+
+    private func setStateData(_ data: Data) -> Bool {
+        guard let context else { return false }
+        let restored = data.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return llama_state_seq_set_data(context, base.assumingMemoryBound(to: UInt8.self), data.count, 0)
+        }
+        if restored != data.count {
+            llama_memory_clear(llama_get_memory(context), true)
+            return false
+        }
+        return true
     }
 
     private func tokenize(_ text: String) throws -> [llama_token] {

@@ -16,6 +16,11 @@ final class ChatStore: ObservableObject {
     /// empty while she is still thinking.
     @Published private(set) var streamingText = ""
     @Published private(set) var usingRealModel = false
+    /// Co-browsing bubble reaction, streamed token by token.
+    @Published private(set) var reactionText = ""
+    @Published private(set) var isReacting = false
+    /// Timings of the most recent generation (speed layer).
+    @Published private(set) var lastMetrics: SpeedMetrics?
 
     private var pack: MemoryPack?
     private let llamaEngine = LlamaEngine()
@@ -23,6 +28,11 @@ final class ChatStore: ObservableObject {
     private var activeEngine: ChatEngine = StubEngine()
     private var stubNoticeShown = false
     private var currentTask: Task<Void, Never>?
+    private var reactionTask: Task<Void, Never>?
+    /// Streaming UI flush throttle: first spoken token lands
+    /// immediately, later refreshes merge at ~30ms intervals.
+    private var lastStreamFlush = Date.distantPast
+    private var lastReactionFlush = Date.distantPast
     private let drawEngine: DrawEngine = PlaceholderDrawEngine()
     private let creationTools = CreationTools.shared
     private let speechOutput = SpeechOutputService.shared
@@ -55,6 +65,25 @@ final class ChatStore: ObservableObject {
         speechOutput.stop()
     }
 
+    /// Publishes streaming text with ~30ms merge throttling; the
+    /// first non-empty spoken text always lands immediately so
+    /// the first token is never delayed by the throttle.
+    private func flushStreaming(_ text: String, force: Bool = false) {
+        let now = Date()
+        let firstVisible = streamingText.isEmpty && !text.isEmpty
+        guard force || firstVisible || now.timeIntervalSince(lastStreamFlush) >= 0.03 else { return }
+        lastStreamFlush = now
+        streamingText = text
+    }
+
+    private func flushReaction(_ text: String, force: Bool = false) {
+        let now = Date()
+        let firstVisible = reactionText.isEmpty && !text.isEmpty
+        guard force || firstVisible || now.timeIntervalSince(lastReactionFlush) >= 0.03 else { return }
+        lastReactionFlush = now
+        reactionText = text
+    }
+
     private func reply(to userText: String) async {
         guard let pack else {
             append(ChatMessage(role: .system, text: "记忆包还没加载好，等一下再说。"))
@@ -62,6 +91,7 @@ final class ChatStore: ObservableObject {
         }
         isGenerating = true
         streamingText = ""
+        lastStreamFlush = .distantPast
         defer {
             isGenerating = false
             streamingText = ""
@@ -72,21 +102,22 @@ final class ChatStore: ObservableObject {
         var spoken = ""
         for level in 0...2 {
             if Task.isCancelled { return }
-            let prompt = PromptBuilder.build(pack: pack,
-                                             history: history,
-                                             newUserText: userText,
-                                             retryLevel: level)
+            let parts = PromptBuilder.buildParts(pack: pack,
+                                                 history: history,
+                                                 newUserText: userText,
+                                                 retryLevel: level)
             let params = level == 0
                 ? GenerationParams()
                 : GenerationParams().escalated(level: level)
             do {
                 var raw = ""
-                for try await chunk in engine.generate(prompt: prompt, params: params) {
+                for try await chunk in engine.generate(parts: parts, params: params) {
                     if Task.isCancelled { return }
                     raw += chunk
                     let partial = Self.partialSpoken(from: raw)
-                    streamingText = ThinkFilter.looksLikeThink(partial) ? "" : partial
+                    flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial)
                 }
+                lastMetrics = engine.lastMetrics
                 let result = ThinkFilter.process(raw)
                 if !result.needsRetry {
                     spoken = result.spoken
@@ -121,10 +152,68 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    // MARK: - Co-browsing bubble reaction (speed layer)
+
+    /// Streams a short bubble reaction to the current page into
+    /// `reactionText`. The browser layer passes plain strings
+    /// (title / page text / captions / transcript) so it never
+    /// depends on browser types. A new reaction cancels the
+    /// previous one; reactions never enter chat history and are
+    /// not spoken aloud.
+    func react(pageTitle: String, pageText: String, captions: String, transcript: String) {
+        guard let pack else { return }
+        // Cancel only the previous reaction; the engine queue is
+        // serial, so a chat generation in flight finishes first
+        // and is never killed by a bubble reaction.
+        reactionTask?.cancel()
+        reactionTask = Task {
+            isReacting = true
+            reactionText = ""
+            lastReactionFlush = .distantPast
+            defer { isReacting = false }
+
+            let engine = await resolveEngine()
+            let context = PromptBuilder.ReactionContext(pageTitle: pageTitle,
+                                                        pageText: pageText,
+                                                        captions: captions,
+                                                        transcript: transcript)
+            let parts = PromptBuilder.buildReactionParts(pack: pack, context: context)
+            let params = GenerationParams.reaction(tier: SpeedTier.current)
+            var raw = ""
+            do {
+                for try await chunk in engine.generate(parts: parts, params: params) {
+                    if Task.isCancelled { return }
+                    raw += chunk
+                    // Reaction prefill pre-closes the think block,
+                    // so raw output is spoken text directly; only
+                    // fall back to think-splitting if the model
+                    // emits its own think tags anyway.
+                    let partial = raw.contains("</think>")
+                        ? Self.partialSpoken(from: raw)
+                        : raw.replacingOccurrences(of: "<think>", with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    flushReaction(ThinkFilter.looksLikeThink(partial) ? "" : partial)
+                }
+            } catch {
+                if Task.isCancelled { return }
+                flushReaction("这页我没看清，再刷一下。", force: true)
+                return
+            }
+            if Task.isCancelled { return }
+            lastMetrics = engine.lastMetrics
+            let spoken = ThinkFilter.process(raw).spoken
+            flushReaction(spoken.isEmpty ? "嗯，我在看呢。" : spoken, force: true)
+        }
+    }
+
+    func stopReaction() {
+        reactionTask?.cancel()
+        llamaEngine.cancelGeneration()
+    }
+
     /// Spoken-so-far from a partial raw stream: everything after
     /// the think close tag, tags stripped. Empty while thinking.
-    static func partialSpoken(from raw: String) -> String {
-        guard let close = raw.range(of: "</think>") else { return "" }
+    static func partialSpoken(from raw: String) -> String {        guard let close = raw.range(of: "</think>") else { return "" }
         return String(raw[close.upperBound...])
             .replacingOccurrences(of: "<think>", with: "")
             .replacingOccurrences(of: "</think>", with: "")
