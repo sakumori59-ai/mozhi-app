@@ -168,7 +168,7 @@ struct CoverView: View {
                 }
             }
             .fileImporter(isPresented: $showImporter,
-                          allowedContentTypes: [.audio]) { result in
+                          allowedContentTypes: [.audio]) { (result: Result<URL, Error>) in
                 handleImport(result)
             }
             .onAppear {
@@ -202,8 +202,8 @@ struct CoverView: View {
         }
     }
 
-    private func handleImport(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let picked = urls.first else { return }
+    private func handleImport(_ result: Result<URL, Error>) {
+        guard case .success(let picked) = result else { return }
         guard let imported = coverService.importSource(from: picked) else { return }
         switch importerTarget {
         case .full: fullURL = imported
