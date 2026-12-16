@@ -13,6 +13,69 @@ workflows:
     scripts:
       - name: Install XcodeGen
         script: brew install xcodegen
+      - name: Download llama/whisper XCFrameworks
+        script: |
+          set -euo pipefail
+          # Official prebuilt XCFrameworks. Neither repo has a root
+          # Package.swift, so SwiftPM cannot resolve them; CI
+          # downloads the release zips into Frameworks/ instead.
+          # Asset names are versioned (llama-<tag>-xcframework.zip),
+          # so releases/latest/download/<asset> cannot be used
+          # directly: resolve the tag first, verify the asset
+          # exists, and fall back to a pinned known-good tag.
+          # (Verified 2026-12-16: llama.cpp "latest" is a marker
+          # release whose nightly-tag.txt names the b-tag carrying
+          # the assets; whisper v1.9.5/v1.9.6 ship no xcframework
+          # asset, v1.9.1 does.)
+          LLAMA_FALLBACK_TAG="b13099"
+          WHISPER_FALLBACK_TAG="v1.9.1"
+          mkdir -p Frameworks .xcframework-tmp
+
+          head_ok() { curl -fsSL -o /dev/null --max-time 60 "$1"; }
+
+          # llama.cpp: latest release -> nightly-tag.txt -> b-tag
+          LLAMA_TAG=""
+          if curl -fsSL --max-time 60 -o .xcframework-tmp/nightly-tag.txt \
+              "https://github.com/ggml-org/llama.cpp/releases/latest/download/nightly-tag.txt"; then
+            LLAMA_TAG="$(tr -d '[:space:]' < .xcframework-tmp/nightly-tag.txt)"
+          fi
+          LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
+          if [ -z "$LLAMA_TAG" ] || ! head_ok "$LLAMA_URL"; then
+            echo "llama latest tag '${LLAMA_TAG}' has no xcframework asset; falling back to ${LLAMA_FALLBACK_TAG}"
+            LLAMA_TAG="$LLAMA_FALLBACK_TAG"
+            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
+          fi
+
+          # whisper.cpp: latest release tag -> versioned asset
+          WHISPER_TAG="$(curl -fsSL -o /dev/null -w '%{url_effective}' --max-time 60 \
+            "https://github.com/ggml-org/whisper.cpp/releases/latest" | sed 's|.*/tag/||')"
+          WHISPER_URL="https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/whisper-${WHISPER_TAG}-xcframework.zip"
+          if [ -z "$WHISPER_TAG" ] || ! head_ok "$WHISPER_URL"; then
+            echo "whisper latest tag '${WHISPER_TAG}' has no xcframework asset; falling back to ${WHISPER_FALLBACK_TAG}"
+            WHISPER_TAG="$WHISPER_FALLBACK_TAG"
+            WHISPER_URL="https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/whisper-${WHISPER_TAG}-xcframework.zip"
+          fi
+
+          echo "llama.cpp:   $LLAMA_URL"
+          echo "whisper.cpp: $WHISPER_URL"
+          curl -fL --retry 3 --max-time 600 -o .xcframework-tmp/llama.zip "$LLAMA_URL"
+          curl -fL --retry 3 --max-time 600 -o .xcframework-tmp/whisper.zip "$WHISPER_URL"
+          unzip -q -o .xcframework-tmp/llama.zip -d .xcframework-tmp/llama
+          unzip -q -o .xcframework-tmp/whisper.zip -d .xcframework-tmp/whisper
+          # Zips nest the bundle under build-apple/; locate it.
+          LLAMA_XCF="$(find .xcframework-tmp/llama -name 'llama.xcframework' -type d | head -1)"
+          WHISPER_XCF="$(find .xcframework-tmp/whisper -name 'whisper.xcframework' -type d | head -1)"
+          if [ -z "$LLAMA_XCF" ]; then echo "ERROR: llama.xcframework not found in llama.zip"; exit 1; fi
+          if [ -z "$WHISPER_XCF" ]; then echo "ERROR: whisper.xcframework not found in whisper.zip"; exit 1; fi
+          rm -rf Frameworks/llama.xcframework Frameworks/whisper.xcframework
+          cp -R "$LLAMA_XCF" Frameworks/llama.xcframework
+          cp -R "$WHISPER_XCF" Frameworks/whisper.xcframework
+          test -d Frameworks/llama.xcframework/ios-arm64
+          test -d Frameworks/whisper.xcframework/ios-arm64
+          echo "llama tag: $LLAMA_TAG"
+          echo "whisper tag: $WHISPER_TAG"
+          ls Frameworks/llama.xcframework Frameworks/whisper.xcframework
+          rm -rf .xcframework-tmp
       - name: Generate Xcode project
         script: xcodegen generate
       - name: Archive (unsigned)

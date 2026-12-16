@@ -11,20 +11,16 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.2.2"
-    CURRENT_PROJECT_VERSION: "4"
+    MARKETING_VERSION: "0.2.3"
+    CURRENT_PROJECT_VERSION: "5"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
-packages:
-  llama:
-    url: https://github.com/ggml-org/llama.cpp
-    branch: master
-  # On-device transcription for the in-app browser's
-  #「听听在说什么」(capture video audio -> whisper -> text).
-  whisper:
-    url: https://github.com/ggml-org/whisper.cpp
-    branch: master
+# llama.cpp / whisper.cpp ship as official prebuilt XCFrameworks
+# downloaded at CI time into Frameworks/ (see codemagic.yaml).
+# They are NOT SwiftPM packages: neither repo has a root
+# Package.swift, so SPM resolution fails. Frameworks/ is
+# git-ignored; the download step recreates it on every build.
 
 targets:
   MozhiApp:
@@ -36,8 +32,12 @@ targets:
     sources:
       - path: MozhiApp
     dependencies:
-      - package: llama
-      - package: whisper
+      # Official XCFrameworks (modules `llama` and `whisper`),
+      # downloaded by CI into Frameworks/ before xcodegen runs.
+      - framework: Frameworks/llama.xcframework
+        embed: true
+      - framework: Frameworks/whisper.xcframework
+        embed: true
       - framework: AVFoundation.framework
       - framework: Speech.framework
       # Cover conversion: Demucs + RVC CoreML models, vDSP
