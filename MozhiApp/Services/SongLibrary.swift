@@ -56,9 +56,9 @@ final class SongLibrary: NSObject, ObservableObject, SongTooling, AVAudioPlayerD
 
     var statusLine: String {
         if songs.isEmpty {
-            return "还没有歌。她在电脑上唱好的歌同步到手机的 Songs 文件夹后，会出现在这里。新歌在电脑上生成，手机只播放。"
+            return "还没有歌。她在电脑上唱好的歌同步到手机的 Songs 文件夹后，会出现在这里。点左上角「翻唱」可以让她翻唱一首。"
         }
-        return "有 \(songs.count) 首她唱的歌。新歌在电脑上生成好同步过来，手机负责播放。"
+        return "有 \(songs.count) 首她唱的歌。点左上角「翻唱」可以让她再翻唱一首。"
     }
 
     func refresh() {
