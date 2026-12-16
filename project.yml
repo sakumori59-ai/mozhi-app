@@ -11,10 +11,15 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
+
+packages:
+  llama:
+    url: https://github.com/ggml-org/llama.cpp
+    branch: master
 
 targets:
   MozhiApp:
@@ -25,6 +30,10 @@ targets:
     # double-add memory-pack.json.
     sources:
       - path: MozhiApp
+    dependencies:
+      - package: llama
+      - framework: AVFoundation.framework
+      - framework: Speech.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mozhi.app
@@ -41,11 +50,17 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-        # Mic is a placeholder in the skeleton; permission string is
-        # declared now so the real ASR wiring needs no plist change.
+        # Voice input (SFSpeechRecognizer + AVAudioEngine) and
+        # read-aloud (AVSpeechSynthesizer) are wired; both
+        # permission strings are required.
         NSMicrophoneUsageDescription: 莫栀听你说话时需要用麦克风转文字。
         NSSpeechRecognitionUsageDescription: 莫栀把你的话转成文字时需要语音识别。
         # Model files (2.5–3.2 GB GGUF) live in Documents; expose them
         # in the Files app so iuL can drop a model in by hand.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        # 小电脑 in-app browser loads arbitrary sites (incl. plain
+        # http pages iuL may open); ATS is relaxed for web content.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsArbitraryLoadsInWebContent: true
