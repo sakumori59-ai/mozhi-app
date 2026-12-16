@@ -87,6 +87,29 @@ workflows:
             -destination "generic/platform=iOS" \
             -archivePath build/MozhiApp.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Verify ggml isolation (link graph)
+        script: |
+          set -euo pipefail
+          # llama and whisper ship conflicting ggml headers; the
+          # app binary must link llama only, WhisperBridge links
+          # whisper, and whisper.framework must be embedded for
+          # runtime. Fail loudly if the graph regresses.
+          APP=build/MozhiApp.xcarchive/Products/Applications/MozhiApp.app
+          echo "--- MozhiApp binary ---"
+          otool -L "$APP/MozhiApp"
+          if otool -L "$APP/MozhiApp" | grep -q "whisper.framework"; then
+            echo "ERROR: app binary links whisper directly (ggml conflict risk)"
+            exit 1
+          fi
+          echo "--- WhisperBridge binary ---"
+          otool -L "$APP/Frameworks/WhisperBridge.framework/WhisperBridge"
+          otool -L "$APP/Frameworks/WhisperBridge.framework/WhisperBridge" | grep -q "whisper.framework" || {
+            echo "ERROR: WhisperBridge does not link whisper"
+            exit 1
+          }
+          test -d "$APP/Frameworks/whisper.framework"
+          test -d "$APP/Frameworks/llama.framework"
+          echo "ggml isolation link graph OK"
       - name: Package unsigned IPA
         script: |
           mkdir -p build/Payload

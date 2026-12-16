@@ -11,8 +11,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.2.4"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "0.2.5"
+    CURRENT_PROJECT_VERSION: "7"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
@@ -23,18 +23,26 @@ settings:
 # git-ignored; the download step recreates it on every build.
 
 targets:
-  # WhisperBridge isolates every whisper.cpp C call in its own
-  # module. llama.xcframework and whisper.xcframework both
-  # ship ggml headers with differing ggml_type definitions;
-  # under whole-module compilation, `import llama` and
-  # `import whisper` in one target collide. The app target
-  # therefore never imports whisper — it talks to
-  # WhisperBridge's pure-Swift API instead.
+  # WhisperBridge isolates every whisper.cpp C call behind a
+  # C shim (WhisperBridge.h + WhisperShim.c). llama.xcframework
+  # and whisper.xcframework both ship ggml headers whose
+  # ggml_type/ggml_op definitions differ. A Swift module doing
+  # `import whisper` records whisper as a required clang
+  # module, so importing that Swift module forces the clang
+  # importer to load whisper's ggml.h next to llama's — the
+  # collision survives even when the app target does not link
+  # whisper itself. The shim removes whisper from the Swift
+  # module graph entirely: whisper.h is included only inside
+  # WhisperShim.c, the public header exposes an opaque
+  # context and plain C functions, and WhisperEngine.swift
+  # sees no ggml type. This target is the only one that
+  # links whisper.xcframework.
   WhisperBridge:
     type: framework
     platform: iOS
     sources:
       - path: WhisperBridge
+        headerVisibility: public
     dependencies:
       - framework: Frameworks/whisper.xcframework
         embed: false
@@ -45,6 +53,9 @@ targets:
         SKIP_INSTALL: "YES"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
+        # whisper.framework sits next to WhisperBridge.framework
+        # in the app's Frameworks dir at runtime.
+        LD_RUNPATH_SEARCH_PATHS: "@loader_path/.. @executable_path/Frameworks"
 
   MozhiApp:
     type: application
@@ -59,11 +70,14 @@ targets:
       # downloaded by CI into Frameworks/ before xcodegen runs.
       - framework: Frameworks/llama.xcframework
         embed: true
-      # whisper.xcframework is embedded for WhisperBridge's
-      # runtime use; the app target itself never imports the
-      # whisper module (see WhisperBridge above).
+      # whisper.xcframework is embedded (copied into the app)
+      # for WhisperBridge's runtime use but NOT linked into
+      # the app target: linking it would put the whisper
+      # clang module in the app's module graph next to llama.
+      # Only WhisperBridge links whisper (see above).
       - framework: Frameworks/whisper.xcframework
         embed: true
+        link: false
       - target: WhisperBridge
         embed: true
       - framework: AVFoundation.framework
@@ -80,6 +94,7 @@ targets:
         # Unsigned CI builds; SideStore re-signs with iuL's Apple ID.
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
     info:
       path: MozhiApp/Info.plist
       properties:
