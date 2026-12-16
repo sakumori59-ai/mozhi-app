@@ -11,8 +11,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.2.1"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.2.2"
+    CURRENT_PROJECT_VERSION: "4"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
@@ -65,6 +65,9 @@ targets:
         # in the Files app so iuL can drop a model in by hand.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        # Her songs keep playing when the app goes to background.
+        UIBackgroundModes:
+          - audio
         # 小电脑 in-app browser loads arbitrary sites (incl. plain
         # http pages iuL may open); ATS is relaxed for web content.
         NSAppTransportSecurity:
