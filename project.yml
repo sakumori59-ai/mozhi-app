@@ -40,6 +40,10 @@ targets:
       - package: whisper
       - framework: AVFoundation.framework
       - framework: Speech.framework
+      # Cover conversion: Demucs + RVC CoreML models, vDSP
+      # index retrieval.
+      - framework: CoreML.framework
+      - framework: Accelerate.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mozhi.app
