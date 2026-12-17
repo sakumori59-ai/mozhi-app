@@ -93,7 +93,7 @@ final class ModelStore: ObservableObject {
     /// first, then the Documents root (older generic imports
     /// landed there), deduped by filename. VisionService
     /// classifies the same scan for its pair detection.
-    static func scanAllGGUFs() -> [ModelFile] {
+    nonisolated static func scanAllGGUFs() -> [ModelFile] {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var found: [ModelFile] = []
