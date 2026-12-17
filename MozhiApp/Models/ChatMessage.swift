@@ -19,9 +19,17 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     /// Relative path inside Documents for a cover she sang
     /// (e.g. "Songs/歌名-莫栀翻唱.m4a"); renders as an audio card.
     var audioPath: String?
+    /// True when generation stopped mid-reply (token budget
+    /// hit or stream error, 0.4.1): the partial text is
+    /// kept and the row offers "接着说". Optional so
+    /// history lines written before 0.4.1 still decode.
+    var unfinished: Bool?
+
+    var isUnfinished: Bool { unfinished == true }
 
     init(role: MessageRole, text: String, imagePath: String? = nil,
-         filePath: String? = nil, audioPath: String? = nil) {
+         filePath: String? = nil, audioPath: String? = nil,
+         unfinished: Bool? = nil) {
         self.id = UUID()
         self.role = role
         self.text = text
@@ -29,5 +37,6 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.imagePath = imagePath
         self.filePath = filePath
         self.audioPath = audioPath
+        self.unfinished = unfinished
     }
 }
