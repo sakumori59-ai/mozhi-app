@@ -42,8 +42,9 @@ enum PromptBuilder {
         /// Strong prefill for short inputs with no anchor
         /// token (0.3.2): think pre-closed, spoken reply
         /// opens with a contentful lead chosen by input
-        /// kind (call / question / acknowledgement / other)
-        /// so the turn cannot collapse onto "我在。". The
+        /// kind (call / self-reference / question /
+        /// acknowledgement / other) so the turn cannot
+        /// collapse onto "我在。". The
         /// Int is the turn offset: it advances every turn,
         /// so consecutive identical short inputs ("我？"
         /// three times) rotate through distinct openings,
@@ -54,11 +55,19 @@ enum PromptBuilder {
     }
 
     /// What a non-anchor short input is doing, for lead
-    /// selection (0.3.2).
+    /// selection (0.3.2; self-reference split out in
+    /// 0.3.3).
     enum ShortKind {
         /// Calling her / checking she is there: "宝宝",
-        /// "在吗", "我？", "你？".
+        /// "在吗", "你？".
         case call
+        /// He is pointing at himself, teasing her:
+        /// "我", "我？", "我说我？". The reply must be
+        /// aimed at him ("你怎么了…"), not treat the
+        /// poke as a call for her (0.3.3: the 20:07
+        /// test had "我？" answered with "哎，怎么啦
+        /// 宝宝" / "你喊我我就来" — direction reversed).
+        case selfRef
         /// A real (if tiny) question: "真的？", "为什么".
         case question
         /// Bare acknowledgement: "嗯", "哦", "好".
@@ -80,10 +89,20 @@ enum PromptBuilder {
         let ackCores: Set<String> = ["嗯", "哦", "啊", "嗯嗯", "哦哦",
                                      "嗯啊", "唉", "哈", "好", "行"]
         if ackCores.contains(core) { return .ack }
-        // Calls: her name, presence checks, pronoun pokes.
+        // Self-reference pokes (0.3.3): the subject is
+        // him, not her — "我"/"我？"/"我说我？" are him
+        // teasing, and must be answered at him. Checked
+        // before calls and questions so "我？" is never
+        // read as calling her or as a plain question.
+        // Longer self-statements ("我想你") are not in
+        // this set and stay .other.
+        let selfRefCores: Set<String> = ["我", "我说我", "我说",
+                                         "我呢", "我啊", "我呀"]
+        if selfRefCores.contains(core) { return .selfRef }
+        // Calls: her name, presence checks, "你" pokes.
         let callMarkers = ["宝宝", "在吗", "在不在", "莫栀", "喂", "哎", "栀子"]
         if callMarkers.contains(where: { trimmed.contains($0) }) { return .call }
-        if core == "我" || core == "你" { return .call }
+        if core == "你" { return .call }
         // Questions: punctuation or question words.
         let questionMarkers = ["？", "?", "什么", "怎么", "为什么", "哪",
                                "谁", "几", "真的", "是吗", "吗", "呢"]
@@ -114,6 +133,13 @@ enum PromptBuilder {
             leads = ["哎，叫我干嘛。", "喊我名字干嘛，想我了？",
                      "听见啦，你喊我我就来。", "叫得这么急，有事找我？",
                      "我在呢，刚在想你今天吃没吃好。", "哎，怎么啦宝宝。"]
+        case .selfRef:
+            // Aimed at him (0.3.3): he poked at himself,
+            // so the reply asks him what is up instead
+            // of answering as if he had called her.
+            leads = ["你怎么了，话说一半。", "你？你想说什么。",
+                     "你啊，今天怎么了。", "你这是逗我呢，接着说。",
+                     "你？有话就直说，别卖关子。", "你说一半留一半，想急我啊。"]
         case .question:
             var set = ["嗯？你问这个干嘛。", "你先说说，你是怎么想的。",
                        "这个问题问得好，我想想啊。", "你问我啊，那我可要认真答了。",
@@ -161,6 +187,8 @@ enum PromptBuilder {
         switch kind {
         case .call:
             tail = "今天过得怎么样，跟我说说。"
+        case .selfRef:
+            tail = "你慢慢说，我听你说完。"
         case .question:
             tail = "你把话说全，我认真陪你聊。"
         case .ack:
@@ -326,6 +354,14 @@ enum PromptBuilder {
             return "他这条只发了「\(trimmed)」。回话必须把 \(token) 说出来接住它（跟着数、逗他一句都行），开头不要用上一句的开头，不要只回「我在呢」。"
         }
         if ThinkFilter.isShortReplyInput(trimmed) {
+            // Self-reference pokes (0.3.3): the lead
+            // already aims at him; the hint keeps the
+            // continuation aimed the same way, so the
+            // model does not drift back to treating
+            // "我？" as him calling her.
+            if shortKind(for: trimmed) == .selfRef {
+                return "他这条只发了「\(trimmed)」，说的是他自己、在逗你，不是在喊你。回话的开头已经替你起好了，接着朝他本人说：问他想说什么、逗他一句都行，不要回「哎/叫我干嘛/你喊我我就来」这类把方向弄反的话，也不要重复上一句的开头。"
+            }
             // The strong prefill already opened the reply;
             // the hint steers the continuation to concrete
             // talk (0.3.2).
