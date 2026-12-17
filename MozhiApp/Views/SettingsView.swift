@@ -241,7 +241,7 @@ struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
-            Text("快：优先用 Q4 模型，陪刷气泡反应上限 60 token。均衡：用当前选的模型，气泡上限 120 token。真机实测（2026-12-17）：Q6 生成约 9.4 tok/s、Q4 约快三成，这是手机芯片的档位；首字快慢主要看下面的缓存后首字。聊天回复两档都是完整预算。打开 app 时她会先把模型和前缀缓存预热好，第一句不用等冷启动。")
+            Text("快：优先用 Q4 模型，陪刷气泡反应上限 60 token。均衡：用当前选的模型，气泡上限 120 token。真机实测（2026-12-17）：Q6 生成约 9.4 tok/s、Q4 约快三成，这是手机芯片的档位；首字按第一个看得见的字计时（0.3.5 起普通轮不再先想一段才开口），主要看下面的缓存后首字。聊天回复两档都是完整预算。打开 app 时她会先把模型和前缀缓存预热好，第一句不用等冷启动。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -264,7 +264,10 @@ struct SettingsView: View {
             }
             if let metrics = lastMetrics {
                 LabeledContent("上次生成", value: metrics.mode)
-                LabeledContent("首字", value: String(format: "%.0f ms", metrics.firstTokenMs))
+                // 首字 = first visible token (0.3.5), the
+                // wait iuL actually perceives; the raw
+                // first-token timing stays internal.
+                LabeledContent("首字", value: String(format: "%.0f ms", metrics.firstVisibleTokenMs ?? metrics.firstTokenMs))
                 LabeledContent("预填充", value: String(format: "%.0f ms", metrics.prefillMs))
                 LabeledContent("生成速度", value: String(format: "%.1f tok/s", metrics.tokensPerSecond))
                 LabeledContent("前缀缓存", value: metrics.prefixCacheHit ? "命中" : "未命中（已重建）")
