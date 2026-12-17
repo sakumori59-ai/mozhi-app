@@ -105,39 +105,103 @@ final class ChatStore: ObservableObject {
 
         let engine = await resolveEngine()
         let history = Array(messages.dropLast())  // exclude the message just sent
-        var spoken = ""
-        for level in 0...2 {
-            if Task.isCancelled { return }
+        let previousSpoken = history.last(where: { $0.role == .mozhi })?.text ?? ""
+        // Short anchor inputs are checked after generation and
+        // before display (PC proxy v2.9 order): their replies
+        // are short, so the stream is buffered for the turn
+        // and only the checked final text is shown.
+        let bufferStream = ThinkFilter.anchorToken(userText) != nil
+
+        func generateOnce(anchorMode: PromptBuilder.AnchorMode,
+                          params: GenerationParams) async throws -> ThinkFilter.Result {
             let parts = PromptBuilder.buildParts(pack: pack,
                                                  history: history,
                                                  newUserText: userText,
-                                                 retryLevel: level)
-            let params = level == 0
-                ? GenerationParams()
-                : GenerationParams().escalated(level: level)
-            do {
-                var raw = ""
-                for try await chunk in engine.generate(parts: parts, params: params) {
-                    if Task.isCancelled { return }
-                    raw += chunk
+                                                 anchorMode: anchorMode)
+            var raw = ""
+            for try await chunk in engine.generate(parts: parts, params: params) {
+                if Task.isCancelled { throw CancellationError() }
+                raw += chunk
+                if !bufferStream {
                     let partial = Self.partialSpoken(from: raw)
                     flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial)
                 }
-                lastMetrics = engine.lastMetrics
-                let result = ThinkFilter.process(raw)
-                if !result.needsRetry {
-                    spoken = result.spoken
-                    break
-                }
-            } catch {
-                if Task.isCancelled { return }
-                append(ChatMessage(role: .system, text: error.localizedDescription))
-                return
             }
+            lastMetrics = engine.lastMetrics
+            return ThinkFilter.process(raw,
+                                       userText: userText,
+                                       previousSpoken: previousSpoken)
+        }
+
+        var spoken = ""
+        do {
+            var result = try await generateOnce(anchorMode: .standard,
+                                                params: GenerationParams())
+            // Generic failures (leak / empty): escalate like
+            // the PC proxy v2.6, at most twice.
+            var genericLevel = 0
+            while result.failure == .generic, genericLevel < 2 {
+                genericLevel += 1
+                result = try await generateOnce(
+                    anchorMode: .genericRetry(genericLevel),
+                    params: GenerationParams().escalated(level: genericLevel))
+            }
+            if result.failure == .shortInput {
+                // v2.9 ladder: retry at temp 0.9, retry at
+                // temp 0.6, then the deterministic fallback
+                // over the best usable body seen.
+                var fallbackSource = result.spoken
+                let first = try await generateOnce(
+                    anchorMode: .shortInputFirst,
+                    params: GenerationParams().shortInputRetry(second: false))
+                if first.failure == .none {
+                    spoken = first.spoken
+                } else {
+                    if !first.spoken.isEmpty { fallbackSource = first.spoken }
+                    let second = try await generateOnce(
+                        anchorMode: .shortInputSecond,
+                        params: GenerationParams().shortInputRetry(second: true))
+                    if second.failure == .none {
+                        spoken = second.spoken
+                    } else {
+                        if !second.spoken.isEmpty { fallbackSource = second.spoken }
+                        spoken = ThinkFilter.shortInputFallback(userText: userText,
+                                                                spoken: fallbackSource)
+                    }
+                }
+            } else if result.failure == .none {
+                spoken = result.spoken
+            }
+            if spoken.isEmpty {
+                spoken = bufferStream
+                    ? ThinkFilter.shortInputFallback(userText: userText, spoken: "")
+                    : ThinkFilter.fallback
+            }
+            // Cross-turn dedupe (proxy v2.7), after the
+            // short-input ladder: same 12-char opening as the
+            // previous reply gets one retry; the retry is
+            // adopted only when it opens differently and
+            // still passes every check.
+            if ThinkFilter.dedupeFails(spoken: spoken,
+                                       previousSpoken: previousSpoken,
+                                       userText: userText) {
+                let retried = try await generateOnce(
+                    anchorMode: .dedupe,
+                    params: GenerationParams().dedupeRetry())
+                if retried.failure == .none,
+                   !ThinkFilter.dedupeFails(spoken: retried.spoken,
+                                            previousSpoken: previousSpoken,
+                                            userText: userText) {
+                    spoken = retried.spoken
+                }
+            }
+        } catch {
+            if Task.isCancelled { return }
+            append(ChatMessage(role: .system, text: error.localizedDescription))
+            return
         }
         if Task.isCancelled { return }
-        let finalText = spoken.isEmpty ? ThinkFilter.fallback : spoken
-        await deliver(finalText)
+        await deliver(spoken)
     }
 
     /// Appends her reply, extracts tool blocks (files into

@@ -321,6 +321,11 @@ final class VisionService: ObservableObject, VisionServicing {
     }
 
     func describe(image: UIImage, prompt: String) async -> String {
+        // Re-scan at use time: a pair imported through the
+        // generic model importer (or dropped into Documents
+        // by hand) is recognized without re-importing or
+        // reopening settings.
+        refresh()
         guard let model = visionModel, let projector else {
             return await placeholder.describe(image: image, prompt: prompt)
         }
@@ -331,29 +336,22 @@ final class VisionService: ObservableObject, VisionServicing {
 
     // MARK: - File management (shared Models directory)
 
+    /// Pair detection over the shared GGUF scan
+    /// (Documents/Models + Documents root, classified by
+    /// filename through ModelStore's rules): a vision GGUF
+    /// plus an mmproj GGUF anywhere in the scan counts as
+    /// imported, whichever importer put them there.
     func refresh() {
-        let fm = FileManager.default
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        var found: [VisionModelFile] = []
-        for dir in [modelsDirectory, docs] {
-            let contents = (try? fm.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles])) ?? []
-            for url in contents where url.pathExtension.lowercased() == "gguf" {
-                let name = url.lastPathComponent
-                let lower = name.lowercased()
-                let isProjector = lower.contains("mmproj")
-                let looksVision = isProjector
-                    || lower.contains("vl") || lower.contains("vision")
-                    || lower.contains("llava") || lower.contains("minicpm-v")
-                guard looksVision else { continue }
-                if !found.contains(where: { $0.name == name }) {
-                    found.append(VisionModelFile(name: name, url: url,
-                                                 isProjector: isProjector))
-                }
+        modelFiles = ModelStore.scanAllGGUFs().compactMap { file in
+            switch file.kind {
+            case .projector:
+                return VisionModelFile(name: file.name, url: file.url, isProjector: true)
+            case .vision:
+                return VisionModelFile(name: file.name, url: file.url, isProjector: false)
+            case .chat:
+                return nil
             }
         }
-        modelFiles = found.sorted { $0.name < $1.name }
     }
 
     /// Imports a vision GGUF or mmproj file into Documents/Models.

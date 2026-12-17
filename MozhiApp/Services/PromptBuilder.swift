@@ -23,6 +23,41 @@ enum PromptBuilder {
         "<think>\n他刚才说的我听懂了。他在等我回话，我想清楚再开口，说一两句就好。"
     ]
 
+    /// Which think prefill a generation attempt opens with.
+    /// The short-input modes mirror the PC proxy v2.9 retry
+    /// prefills; `dedupe` reuses the second escalated anchor
+    /// (proxy RETRY_PREFILLS[1]).
+    enum AnchorMode {
+        case standard
+        case genericRetry(Int)
+        case shortInputFirst
+        case shortInputSecond
+        case dedupe
+    }
+
+    static func anchor(for mode: AnchorMode, userText: String) -> String {
+        switch mode {
+        case .standard:
+            return thinkAnchor
+        case .genericRetry(let level):
+            return retryAnchors[min(max(level - 1, 0), retryAnchors.count - 1)]
+        case .dedupe:
+            return retryAnchors[1]
+        case .shortInputFirst:
+            if let token = ThinkFilter.anchorToken(userText),
+               !ThinkFilter.isDigitToken(token) {
+                return "<think>\n他刚才说的我听懂了。他发的是「\(token)」，要接住它回话，先接住再说别的，别只回嗯。"
+            }
+            return "<think>\n他刚才说的我听懂了。他发的是数字，要接住这个数字回话，先接住再说别的，别只回嗯。"
+        case .shortInputSecond:
+            let token = ThinkFilter.anchorToken(userText) ?? ""
+            if ThinkFilter.isDigitToken(token) {
+                return "<think>\n他刚才说的我听懂了。他发的是数字 \(token)，回话里要带上 \(token) 或「数到 \(token)」，先接住这个数字，再说别的。"
+            }
+            return "<think>\n他刚才说的我听懂了。他发的是「\(token)」，回话里要带上 \(token)，先接住它，再说别的。"
+        }
+    }
+
     /// Prompt split for the engine's prefix KV cache (speed layer):
     /// `staticPrefix` (system + examples) is prefilled once and its
     /// KV state cached; `dynamicTail` (time line, history, core
@@ -40,16 +75,16 @@ enum PromptBuilder {
     static func build(pack: MemoryPack,
                       history: [ChatMessage],
                       newUserText: String,
-                      retryLevel: Int = 0,
+                      anchorMode: AnchorMode = .standard,
                       now: Date = Date()) -> String {
         buildParts(pack: pack, history: history, newUserText: newUserText,
-                   retryLevel: retryLevel, now: now).full
+                   anchorMode: anchorMode, now: now).full
     }
 
     static func buildParts(pack: MemoryPack,
                            history: [ChatMessage],
                            newUserText: String,
-                           retryLevel: Int = 0,
+                           anchorMode: AnchorMode = .standard,
                            now: Date = Date()) -> PromptParts {
         var prefix = turn(role: "system", content: staticSystemText(pack: pack))
         for example in pack.examples {
@@ -65,13 +100,30 @@ enum PromptBuilder {
 
         // Core card at depth 1: right before the last user turn.
         tail += turn(role: "system", content: pack.coreCard)
+        // Short-input scaffolding: the 4B model collapses short
+        // turns onto an "我在呢" template unless the turn itself
+        // names what must be caught (PC proxy v2.8 lesson,
+        // re-proven on the phone 2026-12-17).
+        if let hint = shortInputHint(for: newUserText) {
+            tail += turn(role: "system", content: hint)
+        }
         tail += turn(role: "user", content: newUserText)
 
-        let anchor = retryLevel == 0
-            ? thinkAnchor
-            : retryAnchors[min(retryLevel - 1, retryAnchors.count - 1)]
-        tail += "<|im_start|>assistant\n\(anchor)"
+        tail += "<|im_start|>assistant\n\(anchor(for: anchorMode, userText: newUserText))"
         return PromptParts(staticPrefix: prefix, dynamicTail: tail)
+    }
+
+    /// Per-turn hint for very short messages; nil for normal
+    /// turns so ordinary prompts stay byte-identical.
+    static func shortInputHint(for userText: String) -> String? {
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let token = ThinkFilter.anchorToken(trimmed) {
+            return "他这条只发了「\(trimmed)」。回话必须把 \(token) 说出来接住它（跟着数、逗他一句都行），开头不要用上一句的开头，不要只回「我在呢」。"
+        }
+        if ThinkFilter.isShortInput(trimmed) {
+            return "他这条发得很短：「\(trimmed)」。接住这个具体内容回话，开头不要用上一句的开头，不要只回「我在呢」。"
+        }
+        return nil
     }
 
     // MARK: - Reaction mode (co-browsing bubble)
@@ -194,31 +246,15 @@ enum PromptBuilder {
         return lines.joined(separator: "\n")
     }
 
-    /// Vision pair present in Documents/Models (vision GGUF +
-    /// mmproj projector)? Mirrors VisionService's recognition
-    /// rules without touching its MainActor state; the answer
-    /// changes only on import/delete, and the prefix cache key
-    /// covers the text change.
+    /// Vision pair present (vision GGUF + mmproj projector)?
+    /// Uses the same shared scan and filename classification
+    /// as VisionService, so the prompt's capability line and
+    /// the vision pair check can never disagree; the answer
+    /// changes only on import/delete, and the prefix cache
+    /// key covers the text change.
     private static func visionFilesPresent() -> Bool {
-        let fm = FileManager.default
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        var hasProjector = false
-        var hasVisionModel = false
-        for dir in [docs.appendingPathComponent("Models", isDirectory: true), docs] {
-            let contents = (try? fm.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles])) ?? []
-            for url in contents where url.pathExtension.lowercased() == "gguf" {
-                let lower = url.lastPathComponent.lowercased()
-                if lower.contains("mmproj") {
-                    hasProjector = true
-                } else if lower.contains("vl") || lower.contains("vision")
-                            || lower.contains("llava") || lower.contains("minicpm-v") {
-                    hasVisionModel = true
-                }
-            }
-        }
-        return hasProjector && hasVisionModel
+        let kinds = ModelStore.scanAllGGUFs().map { $0.kind }
+        return kinds.contains(.projector) && kinds.contains(.vision)
     }
 
     /// The only per-minute line; lives in the dynamic tail so the

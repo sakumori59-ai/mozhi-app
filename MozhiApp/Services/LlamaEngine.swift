@@ -86,6 +86,27 @@ struct GenerationParams {
         return copy
     }
 
+    /// Short-input retries (PC proxy v2.9): first retry runs
+    /// hotter (temp 0.9), second cooler (temp 0.6); both raise
+    /// the repeat penalty and take a fresh seed.
+    func shortInputRetry(second: Bool) -> GenerationParams {
+        var copy = self
+        copy.temperature = second ? 0.6 : 0.9
+        copy.repeatPenalty = 1.15
+        copy.seed = UInt32.random(in: 1...UInt32.max)
+        return copy
+    }
+
+    /// Dedupe retry (PC proxy v2.7): temp 0.9, repeat penalty
+    /// 1.15, fresh seed — force a different opening.
+    func dedupeRetry() -> GenerationParams {
+        var copy = self
+        copy.temperature = 0.9
+        copy.repeatPenalty = 1.15
+        copy.seed = UInt32.random(in: 1...UInt32.max)
+        return copy
+    }
+
     /// Co-browsing bubble reaction: short cap, same sampling.
     static func reaction(tier: SpeedTier) -> GenerationParams {
         var params = GenerationParams()
