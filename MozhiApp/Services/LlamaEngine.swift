@@ -37,7 +37,13 @@ enum SpeedTier: String, CaseIterable {
 struct SpeedMetrics: Codable, Equatable {
     var mode: String            // "聊天" / "气泡反应"
     var prefillMs: Double       // cache restore + tail prefill
-    var firstTokenMs: Double    // generation start -> first yield
+    var firstTokenMs: Double    // internal: first raw token yielded
+    /// First token the user can actually see (0.3.5):
+    /// generation start -> first non-empty visible
+    /// spoken text. Settings displays this figure;
+    /// `firstTokenMs` stays as the internal raw-token
+    /// timing. Nil on metrics recorded before 0.3.5.
+    var firstVisibleTokenMs: Double? = nil
     var tokensPerSecond: Double
     var promptTokens: Int
     var generatedTokens: Int
@@ -512,6 +518,23 @@ final class LlamaEngine: ChatEngine {
         var yieldedCount = 0
         var generatedTokens = 0
         var firstTokenMs: Double?
+        var firstVisibleTokenMs: Double?
+        // Whether the prompt left the think block open
+        // (no anchor mode does since 0.3.5; measured
+        // anyway so the visible-token timing stays
+        // honest for any prompt shape).
+        let lastThinkOpen = parts.dynamicTail.range(of: "<think>", options: .backwards)
+        let lastThinkClose = parts.dynamicTail.range(of: "</think>", options: .backwards)
+        let startsInsideThink = lastThinkOpen != nil
+            && (lastThinkClose == nil
+                || lastThinkOpen!.lowerBound > lastThinkClose!.lowerBound)
+        func markVisible(from text: String) {
+            guard firstVisibleTokenMs == nil,
+                  !ThinkFilter.visibleText(from: text,
+                                           startsInsideThink: startsInsideThink).isEmpty
+            else { return }
+            firstVisibleTokenMs = Double(DispatchTime.now().uptimeNanoseconds - generationStart) / 1_000_000
+        }
         var decodeStart: UInt64?
         // PC proxy v2.6 removes "\n\n" from the stop list so the
         // think block is never cut mid-paragraph; sentence closing
@@ -525,6 +548,7 @@ final class LlamaEngine: ChatEngine {
                 mode: params.isReaction ? "气泡反应" : "聊天",
                 prefillMs: prefillMs,
                 firstTokenMs: firstTokenMs ?? Double(now - generationStart) / 1_000_000,
+                firstVisibleTokenMs: firstVisibleTokenMs,
                 tokensPerSecond: decodeSeconds > 0 ? Double(generatedTokens) / decodeSeconds : 0,
                 promptTokens: promptTokens.count,
                 generatedTokens: generatedTokens,
@@ -532,16 +556,15 @@ final class LlamaEngine: ChatEngine {
                 recordedAt: Date())
             lastMetrics = metrics
             metrics.save()
-            // Cold/cached benchmark: the first generation of
-            // the process on a cache miss is the cold figure;
-            // every cache-hit generation refreshes the cached
-            // figure. A warmed-up first generation is a hit,
-            // so it lands in the cached column honestly.
+            // Cold/cached benchmark tracks the first
+            // visible token (what iuL perceives); the
+            // raw first-token timing stays internal.
+            let visibleMs = metrics.firstVisibleTokenMs ?? metrics.firstTokenMs
             var benchmark = SpeedBenchmark.load() ?? SpeedBenchmark()
             if cacheHit {
-                benchmark.cachedFirstTokenMs = metrics.firstTokenMs
+                benchmark.cachedFirstTokenMs = visibleMs
             } else if !hasGeneratedThisProcess {
-                benchmark.coldFirstTokenMs = metrics.firstTokenMs
+                benchmark.coldFirstTokenMs = visibleMs
             }
             benchmark.recordedAt = Date()
             benchmark.save()
@@ -573,6 +596,7 @@ final class LlamaEngine: ChatEngine {
                         if firstTokenMs == nil {
                             firstTokenMs = Double(DispatchTime.now().uptimeNanoseconds - generationStart) / 1_000_000
                         }
+                        markVisible(from: keep)
                     }
                     finishMetrics()
                     return
@@ -581,6 +605,7 @@ final class LlamaEngine: ChatEngine {
                 if firstTokenMs == nil {
                     firstTokenMs = Double(DispatchTime.now().uptimeNanoseconds - generationStart) / 1_000_000
                 }
+                markVisible(from: emittedText)
                 yieldedCount += decoded.count
             }
 

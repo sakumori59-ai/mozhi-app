@@ -148,19 +148,39 @@ enum ThinkFilter {
         var text = raw
         var think = ""
 
-        if let open = text.range(of: "<think>"),
-           let close = text.range(of: "</think>"),
-           open.lowerBound < close.lowerBound {
-            think = String(text[open.upperBound..<close.lowerBound])
-            text = String(text[close.upperBound...])
-        } else if let close = text.range(of: "</think>") {
-            // Missing opening tag (Qwen3.5 quirk the PC proxy repairs):
-            // everything before the close is think.
+        // Think extraction (0.3.5): ordinary turns now
+        // pre-close think in the prompt, so the raw
+        // output is normally spoken text only. Still
+        // strip any think segment the model emits
+        // anyway, preserving spoken text around it; an
+        // unclosed think with nothing spoken before it
+        // means the budget burned thinking.
+        if !text.contains("<think>"), let close = text.range(of: "</think>") {
+            // Missing opening tag (Qwen3.5 quirk the PC
+            // proxy repairs): everything before the
+            // close is think.
             think = String(text[..<close.lowerBound])
             text = String(text[close.upperBound...])
-        } else if text.hasPrefix("<think>") {
-            // Unclosed think: model burned its budget thinking.
-            return Result(spoken: "", think: text, failure: .generic)
+        } else {
+            var thinkParts: [String] = []
+            var unclosedThink = false
+            while let open = text.range(of: "<think>") {
+                if let close = text.range(of: "</think>",
+                                           range: open.upperBound..<text.endIndex) {
+                    thinkParts.append(String(text[open.upperBound..<close.lowerBound]))
+                    text.removeSubrange(open.lowerBound..<close.upperBound)
+                } else {
+                    thinkParts.append(String(text[open.upperBound...]))
+                    text = String(text[..<open.lowerBound])
+                    unclosedThink = true
+                    break
+                }
+            }
+            think = thinkParts.joined(separator: "\n")
+            if unclosedThink,
+               text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return Result(spoken: "", think: think, failure: .generic)
+            }
         }
         text = text.replacingOccurrences(of: "<think>", with: "")
             .replacingOccurrences(of: "</think>", with: "")
@@ -184,7 +204,7 @@ enum ThinkFilter {
         // takes the short-input retry path; ChatStore
         // answers with a contentful strong prefill and,
         // failing that, a deterministic contentful fallback.
-        if isShortReplyInput(userText), isThinReply(closed) {
+        if PromptBuilder.shortKind(for: userText) != nil, isThinReply(closed) {
             return Result(spoken: closed, think: think, failure: .shortInput)
         }
         return Result(spoken: closed, think: think, failure: .none)
@@ -381,7 +401,7 @@ enum ThinkFilter {
         guard !spoken.isEmpty, !previousSpoken.isEmpty else { return false }
         if opening12(spoken) == opening12(previousSpoken) { return true }
         let isShortTurn = anchorToken(userText) != nil
-            || isShortReplyInput(userText)
+            || PromptBuilder.shortKind(for: userText) != nil
         if isShortTurn,
            spoken.contains("我在呢"), previousSpoken.contains("我在呢") {
             return true
@@ -429,6 +449,37 @@ enum ThinkFilter {
             out += "。"
         }
         return String(out.prefix(200))
+    }
+
+    /// Visible spoken text so far in a raw stream
+    /// (0.3.5): think segments removed, an unclosed
+    /// think segment and everything after it hidden.
+    /// `startsInsideThink` is true when the prompt left
+    /// the think block open (no anchor mode does since
+    /// 0.3.5, but the engine measures legacy prompts
+    /// honestly too). ChatStore streams this text;
+    /// LlamaEngine timestamps its first non-empty
+    /// appearance as the first visible token.
+    static func visibleText(from emitted: String,
+                            startsInsideThink: Bool) -> String {
+        var text = emitted
+        if startsInsideThink {
+            guard let close = text.range(of: "</think>") else { return "" }
+            text = String(text[close.upperBound...])
+        }
+        while let open = text.range(of: "<think>") {
+            if let close = text.range(of: "</think>",
+                                       range: open.upperBound..<text.endIndex) {
+                text.removeSubrange(open.lowerBound..<close.upperBound)
+            } else {
+                text = String(text[..<open.lowerBound])
+                break
+            }
+        }
+        if let close = text.range(of: "</think>") {
+            text = String(text[close.upperBound...])
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func looksLikeThink(_ text: String) -> Bool {
