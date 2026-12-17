@@ -9,6 +9,7 @@ struct MessageRow: View {
     @EnvironmentObject private var theme: DayNightTheme
     @EnvironmentObject private var creationTools: CreationTools
     @EnvironmentObject private var songLibrary: SongLibrary
+    @EnvironmentObject private var chatStore: ChatStore
     let message: ChatMessage
 
     @State private var showFile = false
@@ -23,6 +24,22 @@ struct MessageRow: View {
                     .foregroundStyle(theme.primaryText)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if message.isUnfinished {
+                    // Generation stopped mid-reply (0.4.1):
+                    // the partial text stays, and 接着说
+                    // resumes from its tail.
+                    HStack(spacing: 10) {
+                        Text("未说完")
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryText)
+                        Button("接着说") {
+                            chatStore.continueUnfinished(messageID: message.id)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.accent)
+                        .disabled(chatStore.isGenerating)
+                    }
+                }
                 if let imagePath = message.imagePath {
                     drawnImage(path: imagePath)
                 }
@@ -149,7 +166,7 @@ struct MessageRow: View {
         .buttonStyle(.plain)
         .frame(maxWidth: 320)
         .sheet(isPresented: $showFile) {
-            if let file = creationTools.files.first(where: { $0.relativePath == path }) {
+            if let file = creationTools.file(forRelativePath: path) {
                 FilePreviewView(file: file)
             } else {
                 Text("这个文件找不到了（可能被删了）。")

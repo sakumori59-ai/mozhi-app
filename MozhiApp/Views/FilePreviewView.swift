@@ -58,7 +58,7 @@ struct FilePreviewView: View {
                     }
                     Button(isEditing ? "保存" : "编辑") {
                         if isEditing {
-                            _ = try? creationTools.writeDirect(name: file.name, content: content)
+                            _ = try? creationTools.writeDirect(to: file.url, content: content)
                         }
                         isEditing.toggle()
                     }
@@ -77,7 +77,7 @@ struct FilePreviewView: View {
 
     private func exportPDF() {
         if isEditing {
-            _ = try? creationTools.writeDirect(name: file.name, content: content)
+            _ = try? creationTools.writeDirect(to: file.url, content: content)
             isEditing = false
         }
         do {
