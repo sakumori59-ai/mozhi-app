@@ -135,7 +135,7 @@ struct SettingsView: View {
     }
 
     private var modelSection: some View {
-        Section("模型") {
+        Section("聊天模型") {
             Text(modelStore.statusLine)
                 .font(.subheadline)
             ForEach(modelStore.models) { model in
@@ -152,7 +152,7 @@ struct SettingsView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.name)
-                Text(model.sizeText)
+                Text("\(model.kindLabel) · \(model.sizeText)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
