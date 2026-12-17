@@ -471,3 +471,14 @@ Codemagic Archive 校验失败：`WhisperBridge.framework did not contain an Inf
 验收（装上 0.2.8 后）：① 设置页聊天模型只剩 mozhi-4b 一行且蓝勾在它身上，视觉两文件只出现在「看懂图片」节且状态显示已就绪；② 依次发 2、3、44：每条回复报出对应数字、三条开头互异；③ 发一张图她能描述（视觉配对认出已导入文件，不重导）；④ 普通长句聊天不受影响（不触发守卫重试）。
 
 自检：锚点/dedupe/兜底逻辑用 Python 镜像对 2026-12-17 首测原句逐条回放（旧回复全判 miss 且兜底后全接住、合格回复全放行、全角数字边缘用例通过）；改动文件括号配平；project.yml YAML 解析通过（0.2.8/10）；两树 diff 除记忆包与 tools 外一致。真编译以 Codemagic 为准，绿了覆盖装保数据（聊天/模型/记忆包不丢）。
+
+## 22. 0.2.9 大更新（2026-12-17 晚，iuL 定：Q6、声音、速度、陪刷脾气、主动找我、自动同步全要，画图翻唱转换先放）
+
+- **速度**（`LlamaEngine` + `ChatStore`）：app 打开即预热——`warmupAndGreet()` 在启动时加载模型并恢复/预填静态前缀 KV 缓存（`LlamaEngine.warmup`，走同一串行队列、失败静默），第一句只付尾部预填充。快档气泡上限 80→60 token；重复惩罚 1.05→1.08（压 4B 短回复循环，电脑 9B 保持 1.05）。设置页「速度实测」新增真实测量三项：打开预热耗时（含缓存命中/重建标注）、冷启动首字（本进程首次缓存未命中生成）、缓存后首字（最近一次命中生成）——全部真机实测落盘（`SpeedBenchmark`），不预置数字。
+- **陪刷脾气**（新 `MoodService`，状态存 `Documents/mood.json`）：valence/energy 两维 + 最近事件，8 小时半衰期向中性衰减；事件：他夸→升温、他逗→兴奋（会顶嘴）、他情绪低→她收着陪、陪刷刷到喜欢→兴奋、无聊→掉劲、缺席 >6 小时→有点闷。情绪以语气行注入提示词动态尾（聊天 `promptLine`、气泡 `reactionPromptLine`，不进静态前缀、不破 KV 缓存）；数值永不给 iuL，设置页「她的状态」只显示状态词（兴奋/开心/平静/有点闷/有点困）。
+- **主动找我**（`ReminderService` + `ChatStore`）：早 8:00–11:00、晚 19:00–21:30 随机各一条（沿用既有调度）；内容改由她生成——每次打开 app 预热后预生成下一条早/晚问候（80 token 上限、36 小时保鲜），通知正文与点开后聊天里的第一句都是她预生成的原话（`NotificationTap` 携带正文；无预生成时回落罐头句）。缺席 >6 小时打开 app，她先开口一句（生成失败则不硬凑）。通知点开直达聊天（聊天是根屏）。
+- **自动同步**（新 `SyncService` + `KeychainStore`）：设置页填 GitHub 同步令牌（只存 iOS 钥匙串，不进仓库/日志）。打开 app 时经 GitHub contents API 查私有仓 `sakumori59-ai/mozhi-phone` 的 `memory-pack.json`（依次试仓根与 `MozhiApp/Resources/memory-pack.json`），packVersion 高于本地则校验和热替换并提示；聊天中关键词触发（记住/喜欢/生日/考试/约定等）或她回「记下了」类判断时，条目追加本地 `Documents/journal/phone-YYYYMMDD.jsonl`，联网经 contents API 合并上传到仓内 `journal/`（带 sha 合并、去重、上传进度落盘、失败静默下次重试）。设置页显示上次同步时间与当前包版本；无令牌时整节关闭并说明。手机不直接改长期记忆，云端裁决合并（与电脑版 journal 闭环同规矩）。
+- **声音**（新 `FishSpeechService` + `SpeechOutputService`）：设置页填 Fish API Key 与克隆音色 reference_id（均只存钥匙串，代码不写死任何一值）。朗读优先 Fish 克隆音色：`POST api.fish.audio/v1/tts`（header `model: s3-pro-free`，与连接器 helper 同口径）、≤280 字分段合成、最近 20 条 MP3 缓存（`Documents/TTSCache`）、`AVAudioUnitTimePitch` 1.08 倍速播放（电脑版 atempo=1.08 的等效）；`sAiuL→sAiu` 沿用。无网/失败自动回落系统中文女声；设置页标明当前用哪种声音，并有「试听一句」。
+- **Q6**（`ModelStore` + 设置页）：模型行标注量化档与代价（Q6·更聪明慢约三成 / Q4·快）；快档默认仍优先 Q4、均衡档用所选模型（既有 `loadModelIfNeeded` 逻辑核对无误，本轮只加标注与说明）。Q6 文件本身由 iuL 下载导入（手机直下或电脑传），app 不内置下载。
+- 版本 0.2.9 (11)。新文件：`KeychainStore.swift`、`MoodService.swift`、`SyncService.swift`、`FishSpeechService.swift`。改动：`LlamaEngine`（预热/基准/60 token/1.08）、`ChatStore`（预热久别预生成/情绪与 journal 接入）、`PromptBuilder`（情绪行入尾）、`SpeechOutputService`（Fish 优先回落）、`ReminderService`（预生成问候与点开原文）、`MemoryPackStore`（同步热替换入口）、`ModelStore`（量化标注）、`SettingsView`（同步/Fish/状态/实测节）、`MozhiApp`（启动接线）、`project.yml`。
+- 验收（装上 0.2.9 后）：① 打开 app 后第一句回复明显比冷启动快，设置页速度实测有预热/冷首字/缓存首字三项真数；② 夸她一句、逗她一句，语气有别，设置页状态词随之变；③ 隔夜后早间通知正文是她预生成的话，点开聊天里第一句与通知一致；④ 填同步令牌后立即同步：仓里有新包则热替换提示，聊天说一句「记住我喜欢……」后仓内 `journal/` 出现对应文件；⑤ 填 Fish 两项后点「试听一句」是克隆音色，关网再试自动变系统女声且设置页标明；⑥ 导入 Q6 后模型行显示 Q6 标注，均衡档选中 Q6 能聊、快档仍走 Q4。画图/翻唱本轮未动（转换先放，入口与占位照旧）。
