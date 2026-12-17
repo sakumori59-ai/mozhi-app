@@ -375,6 +375,13 @@ final class ChatStore: ObservableObject {
         append(ChatMessage(role: .mozhi, text: caption, imagePath: result.imagePath))
     }
 
+    /// GIF page "发到对话" lands here: the finished GIF appears in
+    /// chat as an animated image card (path is Documents-relative,
+    /// e.g. "GIFs/mozhi-….gif").
+    func addGIF(path: String) {
+        append(ChatMessage(role: .mozhi, text: "GIF 做好了，你看。", imagePath: path))
+    }
+
     /// Cover page "发到对话" lands here: the finished cover
     /// appears in chat as a playable audio card.
     func addCoverResult(_ song: Song) {
