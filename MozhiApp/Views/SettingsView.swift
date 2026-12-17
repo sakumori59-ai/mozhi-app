@@ -33,6 +33,14 @@ struct SettingsView: View {
     @State private var importError: String?
     @AppStorage(SpeedTier.defaultsKey) private var speedTierRaw = SpeedTier.fast.rawValue
     @State private var lastMetrics: SpeedMetrics?
+    @State private var benchmark: SpeedBenchmark?
+    @StateObject private var moodService = MoodService.shared
+    @StateObject private var syncService = SyncService.shared
+    @StateObject private var fishSpeech = FishSpeechService.shared
+    @State private var githubTokenInput = ""
+    @State private var fishKeyInput = ""
+    @State private var fishReferenceInput = ""
+    @State private var secretSavedNote: String?
 
     var body: some View {
         NavigationStack {
@@ -86,14 +94,19 @@ struct SettingsView: View {
         visionService.refresh()
         songLibrary.refresh()
         lastMetrics = SpeedMetrics.load()
+        benchmark = SpeedBenchmark.load()
+        syncService.refreshTokenState()
+        fishReferenceInput = KeychainStore.get(.fishReferenceID) ?? ""
     }
 
     private var settingsForm: some View {
         Form {
             memorySection
+            syncSection
             modelSection
             speedTierSection
             metricsSection
+            moodSection
             voiceSection
             whisperSection
             coverSection
@@ -118,19 +131,61 @@ struct SettingsView: View {
                 LabeledContent("生成时间", value: pack.generatedAt)
             }
             Button("导入记忆包") { showPackImporter = true }
-            Button {
-                Task { await memoryPackStore.syncNow() }
-            } label: {
-                if memoryPackStore.isSyncing {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("同步中……")
+        }
+    }
+
+    private var syncSection: some View {
+        Section("自动同步") {
+            Text(syncService.statusLine)
+                .font(.subheadline)
+            LabeledContent("上次同步", value: syncService.lastSyncText)
+            if let pack = memoryPackStore.pack {
+                LabeledContent("当前记忆包", value: "v\(pack.packVersion)")
+            }
+            if syncService.hasToken {
+                Button {
+                    Task { await syncService.syncNow() }
+                } label: {
+                    if syncService.isSyncing {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("同步中……")
+                        }
+                    } else {
+                        Text("立即同步")
                     }
-                } else {
-                    Text("同步最新记忆包")
+                }
+                .disabled(syncService.isSyncing)
+                Button("清除同步令牌", role: .destructive) {
+                    KeychainStore.delete(.githubToken)
+                    syncService.refreshTokenState()
+                    secretSavedNote = "令牌已清除，自动同步关了。"
+                }
+            } else {
+                SecureField("GitHub 同步令牌", text: $githubTokenInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("保存令牌") {
+                    let token = githubTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !token.isEmpty else { return }
+                    if KeychainStore.set(token, for: .githubToken) {
+                        githubTokenInput = ""
+                        syncService.refreshTokenState()
+                        secretSavedNote = "令牌存好了，正在同步。"
+                        Task { await syncService.syncNow() }
+                    } else {
+                        secretSavedNote = "令牌没存进去，再试一次。"
+                    }
                 }
             }
-            .disabled(memoryPackStore.isSyncing)
+            if let secretSavedNote {
+                Text(secretSavedNote)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Text("令牌只存在这台手机的钥匙串里。打开 app 时她自动查私有仓里的新记忆包、校验后换上；聊天里值得记的事会回传给云端的她合并。没填令牌时这节关着，手动导入照常。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -152,7 +207,9 @@ struct SettingsView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.name)
-                Text("\(model.kindLabel) · \(model.sizeText)")
+                Text(model.quantLabel.isEmpty
+                     ? "\(model.kindLabel) · \(model.sizeText)"
+                     : "\(model.kindLabel) · \(model.quantLabel) · \(model.sizeText)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -178,7 +235,7 @@ struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
-            Text("快：优先用 Q4 模型（Q4 比 Q6 快约三成，为估算，真机实测后修正），陪刷气泡反应上限 80 token。均衡：用当前选的模型，气泡上限 120 token。聊天回复两档都是完整预算。")
+            Text("快：优先用 Q4 模型（Q4 比 Q6 快约三成，为估算，真机实测后修正），陪刷气泡反应上限 60 token。均衡：用当前选的模型（选 Q6 就用 Q6，更聪明、慢约三成），气泡上限 120 token。聊天回复两档都是完整预算。打开 app 时她会先把模型和前缀缓存预热好，第一句不用等冷启动。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -186,6 +243,19 @@ struct SettingsView: View {
 
     private var metricsSection: some View {
         Section("速度实测") {
+            if let benchmark {
+                if let warmup = benchmark.warmupMs {
+                    LabeledContent("打开预热",
+                                   value: String(format: "%.0f ms%@", warmup,
+                                                 benchmark.warmupCacheHit == true ? "（缓存命中）" : "（重建缓存）"))
+                }
+                if let cold = benchmark.coldFirstTokenMs {
+                    LabeledContent("冷启动首字", value: String(format: "%.0f ms", cold))
+                }
+                if let cached = benchmark.cachedFirstTokenMs {
+                    LabeledContent("缓存后首字", value: String(format: "%.0f ms", cached))
+                }
+            }
             if let metrics = lastMetrics {
                 LabeledContent("上次生成", value: metrics.mode)
                 LabeledContent("首字", value: String(format: "%.0f ms", metrics.firstTokenMs))
@@ -193,7 +263,7 @@ struct SettingsView: View {
                 LabeledContent("生成速度", value: String(format: "%.1f tok/s", metrics.tokensPerSecond))
                 LabeledContent("前缀缓存", value: metrics.prefixCacheHit ? "命中" : "未命中（已重建）")
                 LabeledContent("提示 / 生成", value: "\(metrics.promptTokens) / \(metrics.generatedTokens) token")
-            } else {
+            } else if benchmark == nil {
                 Text("还没测过。聊一句或陪刷一次，这里显示这台手机的真实数据。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -201,10 +271,61 @@ struct SettingsView: View {
         }
     }
 
+    private var moodSection: some View {
+        Section("她的状态") {
+            LabeledContent("现在", value: moodService.statusWord)
+            Text(moodService.statusLine)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text("她的脾气会随互动变：你夸她、逗她、陪刷刷到喜欢的，她会兴奋一点；等太久没理她，她会有点闷。状态只体现在她说话的语气里，这里只显示状态词。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var voiceSection: some View {
         Section("语音") {
             Toggle("她的回复自动念出来", isOn: $speechOutput.isEnabled)
-            Text("系统中文女声，语速按定版节奏。克隆音色接好后自动换。")
+            Text(speechOutput.voiceStatusLine)
+                .font(.subheadline)
+            Text(fishSpeech.statusLine)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if KeychainStore.get(.fishAPIKey) == nil {
+                SecureField("Fish Audio API Key", text: $fishKeyInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            } else {
+                HStack {
+                    Text("Fish API Key 已保存")
+                    Spacer()
+                    Button("清除", role: .destructive) {
+                        KeychainStore.delete(.fishAPIKey)
+                        secretSavedNote = "Fish API Key 已清除，朗读回到系统女声。"
+                    }
+                    .font(.footnote)
+                }
+            }
+            TextField("克隆音色 ID（reference_id）", text: $fishReferenceInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("保存 Fish 设置") {
+                let key = fishKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !key.isEmpty {
+                    _ = KeychainStore.set(key, for: .fishAPIKey)
+                    fishKeyInput = ""
+                }
+                let reference = fishReferenceInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                _ = KeychainStore.set(reference.isEmpty ? nil : reference,
+                                      for: .fishReferenceID)
+                secretSavedNote = fishSpeech.isConfigured
+                    ? "存好了，她的回话会用克隆音色念。"
+                    : "存好了，还差一项没填，朗读先用系统女声。"
+            }
+            Button("试听一句") {
+                speechOutput.speak("宝宝，我在呢。这句是用我的声音念的，你听听像不像。")
+            }
+            Text("Key 和音色 ID 只存在这台手机的钥匙串里。克隆音色在线合成、最近 20 条缓存，语速按定版节奏快 8%；没网或合成失败时自动换系统女声，不会哑着。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
