@@ -222,6 +222,15 @@ final class ChatStore: ObservableObject {
         // rotate through distinct openings instead of
         // alternating between two.
         let turnOffset = history.filter { $0.role == .mozhi }.count
+        // Self-learned steering for this turn (0.3.7):
+        // local rules from his past corrections and her
+        // own misses, matched against this input.
+        let learnLine = LearnService.shared.learnHint(for: userText,
+                                                      history: history)
+        // Set when any guard retry fires this turn; the
+        // learn layer records unmatched short inputs
+        // that needed a retry as misses.
+        var guardRetried = false
 
         func strongMode(offset: Int) -> PromptBuilder.AnchorMode {
             isAnchorTurn ? .shortInputStrong(offset)
@@ -252,6 +261,7 @@ final class ChatStore: ObservableObject {
                                                  anchorMode: anchorMode,
                                                  moodLine: MoodService.shared.promptLine,
                                                  journalLine: SyncService.shared.recentJournalText(),
+                                                 learnLine: learnLine,
                                                  previousSpoken: previousSpoken)
             // Strong short-turn prefill: the lead lives in
             // the prompt, so prepend it to the raw output
@@ -305,6 +315,7 @@ final class ChatStore: ObservableObject {
             // with the strong anchor, then the fallback —
             // never a second paid generation (0.3.1).
             if result.failure == .generic {
+                guardRetried = true
                 result = try await generateOnce(
                     anchorMode: isShortTurn ? strongMode(offset: turnOffset + 1)
                                             : .genericRetry(2),
@@ -312,6 +323,7 @@ final class ChatStore: ObservableObject {
                                         : GenerationParams().escalated(level: 1))
             }
             if result.failure == .shortInput {
+                guardRetried = true
                 // One retry with the next rotated lead,
                 // then the deterministic fallback over the
                 // best usable body seen (anchor: token-
@@ -348,6 +360,7 @@ final class ChatStore: ObservableObject {
             if ThinkFilter.dedupeFails(spoken: spoken,
                                        previousSpoken: previousSpoken,
                                        userText: userText) {
+                guardRetried = true
                 let retried = try await generateOnce(
                     anchorMode: isShortTurn ? strongMode(offset: turnOffset + 1)
                                             : .dedupe,
@@ -371,6 +384,15 @@ final class ChatStore: ObservableObject {
         // the cloud 莫栀 adjudicates them into long-term
         // memory (the phone never edits it directly).
         SyncService.shared.maybeRecord(userText: userText, replyText: spoken)
+        // Self-learning (0.3.7): corrections, misses and
+        // his recurring phrases are collected on the
+        // phone; repeated patterns become local rules
+        // that steer the next matching turn at once.
+        LearnService.shared.observeTurn(userText: userText,
+                                        history: history,
+                                        previousSpoken: previousSpoken,
+                                        finalReply: spoken,
+                                        guardRetried: guardRetried)
     }
 
     /// Appends her reply, extracts tool blocks (files into

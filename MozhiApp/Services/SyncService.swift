@@ -234,7 +234,12 @@ final class SyncService: ObservableObject {
         }
         var state = loadUploadState()
         var pushedTotal = 0
-        for file in files where file.lastPathComponent.hasPrefix("phone-")
+        // Learn journals (0.3.7) ride the same push:
+        // corrections, misses, patterns and local rules
+        // go to journal/learn-YYYYMMDD.jsonl in the repo
+        // for the cloud distillation, no new channel.
+        for file in files where (file.lastPathComponent.hasPrefix("phone-")
+            || file.lastPathComponent.hasPrefix("learn-"))
             && file.pathExtension == "jsonl" {
             let name = file.lastPathComponent
             guard let localText = try? String(contentsOf: file, encoding: .utf8) else { continue }

@@ -1107,6 +1107,7 @@ enum PromptBuilder {
                            anchorMode: AnchorMode = .standard,
                            moodLine: String = "",
                            journalLine: String = "",
+                           learnLine: String = "",
                            previousSpoken: String = "",
                            now: Date = Date()) -> PromptParts {
         var prefix = turn(role: "system", content: staticSystemText(pack: pack))
@@ -1141,6 +1142,14 @@ enum PromptBuilder {
         // re-proven on the phone 2026-12-17).
         if let hint = shortInputHint(for: newUserText, history: history) {
             tail += turn(role: "system", content: hint)
+        }
+        // Self-learned steering (0.3.7): local rules she
+        // formed from his corrections and her own misses,
+        // closest to the user turn so they win over the
+        // generic hint. Tail-only; the cloud distills
+        // these into formal categories over time.
+        if !learnLine.isEmpty {
+            tail += turn(role: "system", content: learnLine)
         }
         tail += turn(role: "user", content: newUserText)
 
