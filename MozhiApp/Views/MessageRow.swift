@@ -12,6 +12,7 @@ struct MessageRow: View {
     let message: ChatMessage
 
     @State private var showFile = false
+    @State private var showGif = false
 
     var body: some View {
         switch message.role {
@@ -96,12 +97,26 @@ struct MessageRow: View {
     private func drawnImage(path: String) -> some View {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(path)
-        if let uiImage = UIImage(contentsOfFile: url.path) {
+        // GIFs need frame decoding to animate; stills load directly.
+        let uiImage = path.lowercased().hasSuffix(".gif")
+            ? GifMaker.animatedImage(at: url)
+            : UIImage(contentsOfFile: url.path)
+        if let uiImage {
             Image(uiImage: uiImage)
                 .resizable()
                 .scaledToFit()
                 .frame(maxWidth: 280)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                .contextMenu {
+                    Button {
+                        showGif = true
+                    } label: {
+                        Label("做成 GIF", systemImage: "photo.stack")
+                    }
+                }
+                .sheet(isPresented: $showGif) {
+                    GifView(initialImages: [uiImage])
+                }
         }
     }
 

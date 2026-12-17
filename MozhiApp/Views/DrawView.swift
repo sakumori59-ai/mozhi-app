@@ -23,6 +23,7 @@ struct DrawView: View {
     @State private var notice: String?
     @State private var isGenerating = false
     @State private var lastResult: DrawResult?
+    @State private var showGif = false
 
     private let engine: DrawEngine = PlaceholderDrawEngine()
 
@@ -95,7 +96,9 @@ struct DrawView: View {
                             chatStore.addDrawnImage(lastResult, caption: lastResult.note)
                             dismiss()
                         }
+                        Button("把这张做成 GIF") { showGif = true }
                     }
+                    Button("做 GIF（多图拼 / 视频转）") { showGif = true }
                     if let notice {
                         Text(notice)
                             .font(.footnote)
@@ -110,7 +113,18 @@ struct DrawView: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .sheet(isPresented: $showGif) {
+                GifView(initialImages: lastResultImages)
+            }
         }
+    }
+
+    private var lastResultImages: [UIImage] {
+        guard let lastResult else { return [] }
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(lastResult.imagePath)
+        guard let image = UIImage(contentsOfFile: url.path) else { return [] }
+        return [image]
     }
 
     @ViewBuilder
