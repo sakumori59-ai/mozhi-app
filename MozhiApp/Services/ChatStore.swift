@@ -227,6 +227,46 @@ final class ChatStore: ObservableObject {
         // own misses, matched against this input.
         let learnLine = LearnService.shared.learnHint(for: userText,
                                                       history: history)
+        // Structured think (0.4.0): code builds the
+        // checklist skeleton from the classification;
+        // the model fills only the point cell (≤24
+        // tokens, same static prefix so KV is reused).
+        // The filled checklist steers the reply through
+        // the prompt tail; the point check below retries
+        // a non-short reply that misses the point. The
+        // setting defaults on; off restores 0.3.9.
+        let structuredThink = UserDefaults.standard
+            .object(forKey: "chat.structuredThink") as? Bool ?? true
+        var checklist: PromptBuilder.ThinkChecklist? = nil
+        var thinkLine = ""
+        if structuredThink {
+            var skeleton = PromptBuilder.checklistSkeleton(
+                for: userText, history: history,
+                previousSpoken: previousSpoken)
+            if usingRealModel {
+                let parts = PromptBuilder.checklistParts(
+                    pack: pack, history: history, userText: userText,
+                    skeleton: skeleton,
+                    moodLine: MoodService.shared.promptLine)
+                var rawPoint = ""
+                do {
+                    for try await chunk in engine.generate(
+                        parts: parts,
+                        params: GenerationParams().checklistFill()) {
+                        if Task.isCancelled { throw CancellationError() }
+                        rawPoint += chunk
+                    }
+                    skeleton.point = PromptBuilder.parseChecklistPoint(
+                        raw: rawPoint, fallback: skeleton.point)
+                } catch {
+                    if Task.isCancelled { return }
+                    // A failed fill keeps the deterministic
+                    // point; the reply still runs.
+                }
+            }
+            checklist = skeleton
+            thinkLine = PromptBuilder.checklistLine(skeleton)
+        }
         // Set when any guard retry fires this turn; the
         // learn layer records unmatched short inputs
         // that needed a retry as misses.
@@ -262,6 +302,7 @@ final class ChatStore: ObservableObject {
                                                  moodLine: MoodService.shared.promptLine,
                                                  journalLine: SyncService.shared.recentJournalText(),
                                                  learnLine: learnLine,
+                                                 thinkLine: thinkLine,
                                                  previousSpoken: previousSpoken)
             // Strong short-turn prefill: the lead lives in
             // the prompt, so prepend it to the raw output
@@ -367,6 +408,35 @@ final class ChatStore: ObservableObject {
                     params: isShortTurn ? strongRetryParams()
                                         : GenerationParams().dedupeRetry())
                 if retried.failure == .none,
+                   !ThinkFilter.dedupeFails(spoken: retried.spoken,
+                                            previousSpoken: previousSpoken,
+                                            userText: userText) {
+                    spoken = retried.spoken
+                }
+            }
+            // Point check (0.4.0): a non-short reply that
+            // never touches the checklist point answered
+            // past him. One retry with the escalated
+            // anchor; adopted only when it passes every
+            // guard and catches the point. Short turns
+            // skip it — the strong prefill and the
+            // anchor/thin guards already cover them.
+            if let checklist, !isShortTurn,
+               ThinkFilter.pointCheckFails(
+                   spoken: spoken,
+                   keywords: PromptBuilder.pointKeywords(checklist,
+                                                         userText: userText),
+                   point: checklist.point) {
+                guardRetried = true
+                let retried = try await generateOnce(
+                    anchorMode: .genericRetry(1),
+                    params: GenerationParams().escalated(level: 1))
+                if retried.failure == .none,
+                   !ThinkFilter.pointCheckFails(
+                       spoken: retried.spoken,
+                       keywords: PromptBuilder.pointKeywords(checklist,
+                                                             userText: userText),
+                       point: checklist.point),
                    !ThinkFilter.dedupeFails(spoken: retried.spoken,
                                             previousSpoken: previousSpoken,
                                             userText: userText) {

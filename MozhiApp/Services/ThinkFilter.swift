@@ -477,6 +477,37 @@ enum ThinkFilter {
         return !topics(in: spoken).isDisjoint(with: topics(in: previousSpoken))
     }
 
+    /// Point check (0.4.0, 先想再说): a non-short reply
+    /// that never touches the checklist point — no
+    /// point keyword, and fewer than two of the point's
+    /// content bigrams — answered past what he said.
+    /// ChatStore retries it once. Short turns skip the
+    /// check: the strong prefill catches by construction
+    /// and the anchor/thin guards already cover them.
+    static func pointCheckFails(spoken: String,
+                                keywords: [String],
+                                point: String) -> Bool {
+        guard !spoken.isEmpty else { return true }
+        let normalized = normalizeFullwidth(spoken)
+        for word in keywords where word.count >= 2 {
+            if normalized.contains(normalizeFullwidth(word)) { return false }
+        }
+        let core = String(point.filter {
+            !"的了呢啊吧吗，。！？!?…、；：·~ \t\n\r".contains($0)
+        })
+        let chars = Array(core)
+        guard chars.count >= 4 else { return true }
+        var hits = 0
+        var seen = Set<String>()
+        for i in 0..<(chars.count - 1) {
+            let bigram = String(chars[i...(i + 1)])
+            if seen.insert(bigram).inserted, spoken.contains(bigram) {
+                hits += 1
+            }
+        }
+        return hits < 2
+    }
+
     /// Cross-turn dedupe (proxy v2.7): the new reply opens
     /// with the same 12 characters as the previous one. The
     /// phone adds the template collapses seen 2026-12-17:

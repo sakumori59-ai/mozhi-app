@@ -111,6 +111,7 @@ final class LearnService: ObservableObject {
         case "ack": return "他只回「嗯」的时候"
         case "emoji": return "他只发表情的时候"
         case "anchor": return "他发数字的时候"
+        case "correction:date": return "他纠正你时间的时候"
         case "progress": return "他催进度的时候"
         case "brushOff": return "他说「没事」的时候"
         case "hurt": return "他委屈的时候"
@@ -161,6 +162,7 @@ final class LearnService: ObservableObject {
             return kind == .correction || kind == .caughtOut || kind == .hurt
         }
         let t = userText
+        if PromptBuilder.isDateCorrection(t) { return true }
         if t.hasPrefix("不是") || t.contains("我说的是") { return true }
         if ["在编", "编造", "瞎编", "胡编", "你变了", "你说错了"]
             .contains(where: { t.contains($0) }) { return true }
@@ -184,9 +186,17 @@ final class LearnService: ObservableObject {
             let historyBeforePrev = Array(history.dropLast(
                 history.lastIndex(where: { $0.role == .iuL })
                     .map { history.count - $0 } ?? 0))
-            let key = prevUser.isEmpty
-                ? "long"
-                : Self.learnKey(for: prevUser, history: historyBeforePrev)
+            // Date corrections (0.3.9) get their own key:
+            // the lesson is about time anchoring, not the
+            // kind of the turn she answered wrongly, and
+            // it must not wait for a second offense of
+            // the same kind to form a rule.
+            let dateCorrection = PromptBuilder.isDateCorrection(userText)
+            let key = dateCorrection
+                ? "correction:date"
+                : (prevUser.isEmpty
+                    ? "long"
+                    : Self.learnKey(for: prevUser, history: historyBeforePrev))
             appendEntry(LearnEntry(
                 ts: now, type: "correction",
                 userText: userText,
@@ -197,7 +207,9 @@ final class LearnService: ObservableObject {
             let count = (state.correctionCounts[key] ?? 0) + 1
             state.correctionCounts[key] = count
             if count >= 2 {
-                let note = "他上次纠正过：他发「\(String(prevUser.prefix(30)))」时你回了「\(String(previousSpoken.prefix(40)))」，他纠正说「\(String(userText.prefix(30)))」。这次同类的话，先按他纠正的方向接，别再犯同样的错。"
+                let note = dateCorrection
+                    ? "他纠正过时间：你把过去的事安到了今天，他纠正说「\(String(userText.prefix(30)))」。提旧事先对时间：过去的事带日期说（前几天四级那次），不许说成今天的；被纠正先认记混了、把正确时间说回来。"
+                    : "他上次纠正过：他发「\(String(prevUser.prefix(30)))」时你回了「\(String(previousSpoken.prefix(40)))」，他纠正说「\(String(userText.prefix(30)))」。这次同类的话，先按他纠正的方向接，别再犯同样的错。"
                 upsertRule(key: key, note: note, count: count, now: now)
             }
             saveState()
@@ -283,6 +295,14 @@ final class LearnService: ObservableObject {
                 matched.append(rule)
             } else if rule.key.hasPrefix("phrase:"),
                       userText.contains(String(rule.key.dropFirst(7))) {
+                matched.append(rule)
+            } else if rule.key == "correction:date",
+                      PromptBuilder.isDateCorrection(userText)
+                        || ["四级", "考试", "活动", "那天", "上次",
+                            "前几天", "昨天", "今天"]
+                            .contains(where: { userText.contains($0) }) {
+                // Date lessons apply to any time-relevant
+                // turn, not only to corrections (0.3.9).
                 matched.append(rule)
             }
         }

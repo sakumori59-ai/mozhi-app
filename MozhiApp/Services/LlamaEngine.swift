@@ -178,6 +178,20 @@ struct GenerationParams {
         return copy
     }
 
+    /// Structured-think point fill (0.4.0): one short
+    /// phrase, cool sampling, stop at the first line
+    /// break or period. 24 tokens at Q6 speed is about
+    /// a second — the checklist's whole latency budget;
+    /// the static prefix is shared with the reply
+    /// prompt, so prefill is tail-only.
+    func checklistFill() -> GenerationParams {
+        var copy = self
+        copy.temperature = 0.3
+        copy.maxTokens = 24
+        copy.stopStrings = ["\n", "。", "<|im_end|>"]
+        return copy
+    }
+
     /// Co-browsing bubble reaction: short cap, same sampling.
     static func reaction(tier: SpeedTier) -> GenerationParams {
         var params = GenerationParams()

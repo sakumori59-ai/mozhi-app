@@ -178,6 +178,20 @@ enum PromptBuilder {
         return sawEmoji
     }
 
+    /// True when he is correcting a date (0.3.9): she
+    /// pinned a past event to today ("今天除了四级")
+    /// and he pushes back ("不是今天的"). A date
+    /// correction is a correction of fact, not of
+    /// wording — the reply owns the wrong date and
+    /// says the right one back, never kicks the ball
+    /// back with "那你说的是啥".
+    static func isDateCorrection(_ text: String) -> Bool {
+        ["不是今天", "那是前几天", "前几天的", "是前几天的",
+         "那是昨天的", "不是昨天的", "记错时间", "时间记错",
+         "时间错了", "日期错了", "那是上次的", "上周的"]
+            .contains(where: { text.contains($0) })
+    }
+
     /// Classifies a short reply input; nil when the input
     /// is not one (anchor turns keep their own path).
     /// Semantic kinds (0.3.6, from iuL's real speaking
@@ -222,6 +236,7 @@ enum PromptBuilder {
         }
         let correctionCores: Set<String> = ["不是", "不对", "错了", "不是这个",
                                             "我说的是", "不是这样", "你说错了"]
+        if isDateCorrection(trimmed) { return .correction }
         if correctionCores.contains(core) || core.hasPrefix("我说的是")
             || core.hasPrefix("不是我") {
             return .correction
@@ -541,9 +556,15 @@ enum PromptBuilder {
             leads = ["好，停了。", "嗯，不弄了。", "停停停，听你的。",
                      "好，先放这儿。", "不继续了，你说停就停。"]
         case .correction:
-            leads = ["嗯？我说错了？", "不是这个啊，那你说的是哪个。",
-                     "我说偏了，你重新说。", "哦，我听岔了。",
-                     "你纠正我，我改过来。"]
+            if isDateCorrection(trimmed) {
+                leads = ["哦对，我记混了。", "我上一句把时间说错了。",
+                         "对，那是前几天的。", "我上一句说错了，改过来。",
+                         "嗯，记混了，那不是今天的事。"]
+            } else {
+                leads = ["我上一句说错了。", "不是这个啊，那你说的是哪个。",
+                         "我说偏了，你重新说。", "哦，我听岔了。",
+                         "你纠正我，我改过来。"]
+            }
         case .caughtOut:
             leads = ["被你抓住了，那句是我编的。", "嗯，我瞎编了，不对。",
                      "你说得对，我不该编。", "这句不算，我收回。",
@@ -1061,7 +1082,9 @@ enum PromptBuilder {
         case .stop:
             tail = "你想继续的时候再喊我。"
         case .correction:
-            tail = "你把对的说给我，我按你说的来。"
+            tail = isDateCorrection(userText)
+                ? "那是前几天的事，我记混了。"
+                : "你把对的说给我，我按你说的来。"
         case .caughtOut:
             tail = "我重新说，只说真知道的。"
         case .progress:
@@ -1247,6 +1270,7 @@ enum PromptBuilder {
                            moodLine: String = "",
                            journalLine: String = "",
                            learnLine: String = "",
+                           thinkLine: String = "",
                            previousSpoken: String = "",
                            now: Date = Date()) -> PromptParts {
         var prefix = turn(role: "system", content: staticSystemText(pack: pack))
@@ -1289,6 +1313,15 @@ enum PromptBuilder {
         // these into formal categories over time.
         if !learnLine.isEmpty {
             tail += turn(role: "system", content: learnLine)
+        }
+        // Structured think checklist (0.4.0): the
+        // checklist she ran before opening her mouth —
+        // kind, context, her last claim, and the one
+        // point this reply must catch. Closest to the
+        // user turn so it steers the opening; tail-only,
+        // the cached prefix never sees it.
+        if !thinkLine.isEmpty {
+            tail += turn(role: "system", content: thinkLine)
         }
         tail += turn(role: "user", content: newUserText)
 
@@ -1391,7 +1424,10 @@ enum PromptBuilder {
         case .stop:
             return "他叫停了。立刻停下当前的事，不加「先到这儿」之类收尾，不继续推销，不解释一堆；一句停了就好。"
         case .correction:
-            return "他纠正你了。先认错改口，不辩解，按他纠正的说法继续；说错的地方直接改过来。"
+            if isDateCorrection(userText) {
+                return "他纠正的是时间，纠正指的是你上一句里说的那件事。先把那件事说回来认错（如「哦对，四级是 12 号的，我说成今天了」），把正确时间说回来；不许问「你说的是啥」，不许读成「你没在今天说」。"
+            }
+            return "他纠正你了，纠正指的是你上一句里说的那件事。先把那件事说回来认错改口（如「我上一句把……说错了」），不辩解；不许问「你说的是啥」把球踢回去。"
         case .caughtOut:
             return "他抓到你编造了。直接承认那句是编的、收回它，不狡辩；重新说只说真知道的，不知道就说不知道。"
         case .progress:
@@ -1434,8 +1470,11 @@ enum PromptBuilder {
         if ["在编", "编造", "瞎编", "胡编"].contains(where: { t.contains($0) }) {
             return "他抓到你编造了。直接承认、收回那句，只说真知道的，不知道就说不知道。"
         }
+        if isDateCorrection(t) {
+            return "他纠正的是时间，纠正指的是你上一句里说的那件事。先把那件事说回来认错（如「哦对，四级是 12 号的，我说成今天了」），把正确时间说回来；不许问「你说的是啥」把球踢回去。"
+        }
         if t.hasPrefix("不是") || t.contains("我说的是") {
-            return "他纠正你了。先认错改口，不辩解，按他纠正的说法继续。"
+            return "他纠正你了，纠正指的是你上一句里说的那件事。先把那件事说回来认错改口，不辩解；不许问「你说的是啥」把球踢回去。"
         }
         if ["卡了", "到哪了", "好了没", "进度"].contains(where: { t.contains($0) }) {
             return "他催进度。报真实状态：做到哪了、卡在哪、下一步；不知道就照实说在弄，不编进度。"
@@ -1461,6 +1500,352 @@ enum PromptBuilder {
             return "他分享日常。接住他话里的具体细节追问一句，不编他没说的，不空转安慰；他累时最多问一个问题。"
         }
         return nil
+    }
+
+    // MARK: - Structured think checklist (先想再说, 0.4.0)
+
+    /// The checklist she runs before speaking (iuL
+    /// 2026-12-17 22:27: "开口前先在心里想一遍"). Unlike
+    /// the old free-form think — slow, and it leaked —
+    /// the skeleton is built by code from the
+    /// classification the app already computed (kind,
+    /// context state, her previous claim, what a
+    /// correction binds to), and the model fills exactly
+    /// one cell: the point this reply must catch. The
+    /// checklist is injected into the prompt tail and
+    /// never displayed; ThinkFilter still guards the
+    /// spoken text, and a point check retries replies
+    /// that miss the point entirely.
+    struct ThinkChecklist {
+        var kindLabel: String
+        var contextLabel: String
+        var previousClaim: String
+        var bindingTarget: String
+        var point: String
+        var isShort: Bool
+    }
+
+    /// Human label for this turn's class: the short kind
+    /// when one applies, the anchor class for digit
+    /// turns, else the long-turn job `turnHint` sees.
+    static func turnClassLabel(for userText: String,
+                               history: [ChatMessage] = []) -> String {
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ThinkFilter.anchorToken(trimmed) != nil { return "短数字" }
+        if let kind = shortKind(for: trimmed, history: history) {
+            switch kind {
+            case .call: return "呼唤查岗"
+            case .selfRef: return "自指逗弄"
+            case .question: return "短疑问"
+            case .ack: return "单字回应"
+            case .emoji: return "只发表情"
+            case .stop: return "叫停"
+            case .correction:
+                return isDateCorrection(trimmed) ? "日期纠正" : "纠正"
+            case .caughtOut: return "质疑编造"
+            case .progress: return "催进度"
+            case .brushOff: return "说没事"
+            case .hurt: return "委屈求陪"
+            case .feelingAsk: return "问感觉"
+            case .memoryAsk: return "问记忆"
+            case .affection: return "撒娇亲昵"
+            case .reconcile: return "吵后和好"
+            case .capability: return "问能力"
+            case .explain: return "要解释"
+            case .other: return "短句闲聊"
+            }
+        }
+        let t = trimmed
+        if ["不气了", "别气了", "不生气了", "不吵了", "和好"]
+            .contains(where: { t.contains($0) }) { return "吵后和好" }
+        if ["停停停", "先别", "先算了"].contains(where: { t.contains($0) }) {
+            return "叫停"
+        }
+        if ["在编", "编造", "瞎编", "胡编"].contains(where: { t.contains($0) }) {
+            return "质疑编造"
+        }
+        if isDateCorrection(t) { return "日期纠正" }
+        if t.hasPrefix("不是") || t.hasPrefix("不对")
+            || t.contains("我说的是") || t.contains("你说错了") {
+            return "纠正"
+        }
+        if ["卡了", "到哪了", "好了没", "进度"].contains(where: { t.contains($0) }) {
+            return "催进度"
+        }
+        if ["你变了", "烦我", "不理我", "敷衍我", "冷淡"]
+            .contains(where: { t.contains($0) }) { return "委屈求陪" }
+        if ["没事", "没什么"].contains(where: { t.hasPrefix($0) }) {
+            return "说没事"
+        }
+        if ["上次聊到哪", "你记得", "记得吗", "我刚说"]
+            .contains(where: { t.contains($0) }) { return "问记忆" }
+        if ["你能", "能不能", "可以吗"].contains(where: { t.contains($0) }) {
+            return "问能力"
+        }
+        if ["为什么", "怎么回事", "什么意思", "改了啥", "怎么弄的"]
+            .contains(where: { t.contains($0) }) { return "要解释" }
+        if ["帮我写", "帮我查", "提醒我", "记住", "帮我画", "帮我做"]
+            .contains(where: { t.contains($0) }) { return "下指令做事" }
+        if ["没用", "等到吗", "好累", "想哭", "难受", "睡不着"]
+            .contains(where: { t.contains($0) }) { return "低落自我怀疑" }
+        if ["累", "食堂", "实验", "考试", "吃", "睡", "作业", "上班", "放假"]
+            .contains(where: { t.contains($0) }) { return "日常分享" }
+        if t.contains("想你") { return "撒娇亲昵" }
+        return "日常闲聊"
+    }
+
+    static func contextLabel(_ state: ContextState) -> String {
+        switch state {
+        case .calm: return "平稳"
+        case .quarrel: return "刚吵过"
+        case .affectionate: return "亲昵中"
+        case .low: return "他情绪低"
+        case .working: return "做事中"
+        case .testing: return "他在连发"
+        }
+    }
+
+    /// Her previous claim in one breath: the first
+    /// sentence of her last reply, capped. A correction
+    /// binds to this, so the checklist names it.
+    static func previousClaimSummary(_ previousSpoken: String) -> String {
+        let trimmed = previousSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "无" }
+        var first = trimmed
+        for terminator in ["。", "！", "？", "…"] {
+            if let range = first.range(of: terminator) {
+                first = String(first[..<range.lowerBound])
+                break
+            }
+        }
+        return String(first.prefix(40))
+    }
+
+    /// What this turn's reply must bind to: a correction
+    /// binds to her previous claim, a memory question to
+    /// what he just said, progress to the running task,
+    /// everything else to the concrete thing in his
+    /// sentence.
+    static func bindingTarget(for userText: String,
+                              history: [ChatMessage] = [],
+                              previousSpoken: String = "") -> String {
+        let label = turnClassLabel(for: userText, history: history)
+        switch label {
+        case "纠正", "日期纠正", "质疑编造":
+            let claim = previousClaimSummary(previousSpoken)
+            return claim == "无" ? "她上一句说的话" : "她上一句说的「\(claim)」"
+        case "问记忆":
+            return "他刚说的话"
+        case "催进度":
+            return "正在做的事"
+        case "吵后和好":
+            return "刚才那点（不编细节）"
+        default:
+            return "他这句里的具体东西"
+        }
+    }
+
+    /// Code-built skeleton; the model fills only
+    /// `point`. Short turns carry a one-line skeleton
+    /// (kind + point) because the strong prefill
+    /// already aims the opening.
+    static func checklistSkeleton(for userText: String,
+                                  history: [ChatMessage] = [],
+                                  previousSpoken: String = "") -> ThinkChecklist {
+        let isShort = ThinkFilter.anchorToken(userText) != nil
+            || shortKind(for: userText, history: history) != nil
+        return ThinkChecklist(
+            kindLabel: turnClassLabel(for: userText, history: history),
+            contextLabel: contextLabel(contextState(history: history)),
+            previousClaim: previousClaimSummary(previousSpoken),
+            bindingTarget: bindingTarget(for: userText,
+                                         history: history,
+                                         previousSpoken: previousSpoken),
+            point: deterministicPoint(for: userText,
+                                      history: history,
+                                      previousSpoken: previousSpoken),
+            isShort: isShort)
+    }
+
+    /// Deterministic point when the model's fill is
+    /// unusable (or the stub engine is answering): the
+    /// concrete thing this class of turn must catch.
+    static func deterministicPoint(for userText: String,
+                                   history: [ChatMessage] = [],
+                                   previousSpoken: String = "") -> String {
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let token = ThinkFilter.anchorToken(trimmed) {
+            return "数字\(token)"
+        }
+        let label = turnClassLabel(for: trimmed, history: history)
+        switch label {
+        case "只发表情":
+            switch emojiMeaning(for: trimmed) {
+            case .thinking: return "他在想什么"
+            case .praise: return "他夸你"
+            case .surprise: return "他看见什么了"
+            case .eyeRoll: return "他嫌弃哪句"
+            case .sleepy: return "他困了"
+            case .shush: return "他想小声说的话"
+            case .peek: return "他偷看什么"
+            case .angry: return "他气的点"
+            case .sad: return "他难过的事"
+            case .laughing: return "他笑的事"
+            case .affection: return "他黏你的劲儿"
+            case .generic: return "这个表情的意思"
+            }
+        case "日期纠正":
+            return trimmed.contains("四级") || previousSpoken.contains("四级")
+                ? "四级是前几天的" : "上一句的时间"
+        case "纠正":
+            return "上一句说错的那件事"
+        case "质疑编造":
+            return "编的那句"
+        case "催进度":
+            return "做到哪了"
+        case "委屈求陪":
+            return "他委屈的点"
+        case "说没事":
+            return "他说没事背后的事"
+        case "问记忆":
+            return "他刚说的话"
+        case "问能力":
+            return "能不能做、做到哪一步"
+        case "要解释":
+            return "他问的为什么"
+        case "吵后和好":
+            return "刚才那点"
+        case "下指令做事":
+            for verb in ["帮我写", "帮我查", "提醒我", "记住", "帮我画", "帮我做"] {
+                if let range = trimmed.range(of: verb) {
+                    let object = String(trimmed[range.upperBound...]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .prefix(10))
+                    if !object.isEmpty { return object }
+                }
+            }
+            return "他让做的事"
+        default:
+            let core = String(trimmed.filter {
+                !"，。！？!?…、；：·~ \t\n\r".contains($0)
+            }.prefix(12))
+            return core.isEmpty ? "他这句的话" : core
+        }
+    }
+
+    /// Prompt for the point fill: same static prefix as
+    /// the reply prompt (KV reuse), a short tail that
+    /// hands the model the skeleton and asks for the
+    /// point alone. The assistant turn is prefilled
+    /// with "接点：" so the whole budget goes to the
+    /// phrase; the fill is capped at 24 tokens by
+    /// GenerationParams.checklistFill().
+    static func checklistParts(pack: MemoryPack,
+                               history: [ChatMessage],
+                               userText: String,
+                               skeleton: ThinkChecklist,
+                               moodLine: String = "",
+                               now: Date = Date()) -> PromptParts {
+        let prefix = buildParts(pack: pack, history: [], newUserText: "")
+            .staticPrefix
+        var tail = turn(role: "system", content: timeLine(now: now))
+        if !moodLine.isEmpty {
+            tail += turn(role: "system", content: moodLine)
+        }
+        for message in trimmedHistory(history, budget: 400, maxMessages: 8) {
+            let role = message.role == .iuL ? "user" : "assistant"
+            tail += turn(role: role, content: message.text)
+        }
+        let ask = "开口前先想一想。他这句的类是「\(skeleton.kindLabel)」，前情是「\(skeleton.contextLabel)」，你上一句说了「\(skeleton.previousClaim)」，这句要绑住「\(skeleton.bindingTarget)」。只补接点：这句回话必须接住的具体东西，一个短语，不超过15个字。只输出接点短语本身，不解释、不复述清单、不编他没说过的具体事件。"
+        tail += turn(role: "system", content: ask)
+        tail += turn(role: "user", content: userText)
+        tail += "<|im_start|>assistant\n<think>\n他刚才说的我听懂了。</think>\n接点："
+        return PromptParts(staticPrefix: prefix, dynamicTail: tail)
+    }
+
+    /// Parses the model's point fill. Anything that
+    /// echoes the skeleton, narrates a plan, or runs
+    /// long is rejected and the deterministic point
+    /// stands — the checklist must never become a new
+    /// leak channel.
+    static func parseChecklistPoint(raw: String,
+                                    fallback: String) -> String {
+        var text = ThinkFilter.visibleText(from: raw, startsInsideThink: false)
+        for prefix in ["接点：", "接点:", "接点"] where text.hasPrefix(prefix) {
+            text = String(text.dropFirst(prefix.count))
+            break
+        }
+        if let newline = text.firstIndex(of: "\n") {
+            text = String(text[..<newline])
+        }
+        if let period = text.firstIndex(of: "。") {
+            text = String(text[..<period])
+        }
+        text = text.trimmingCharacters(
+            in: CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "，。！？!?…、；：·~\"'“”‘’")))
+        guard text.count >= 2, text.count <= 20 else { return fallback }
+        // Skeleton echoes only: a bare "清单" is a
+        // legitimate point ("购物清单"), so the reject
+        // list names the echo formats, not the word.
+        if text.contains("类=") || text.contains("前情=")
+            || text.contains("绑住=") || text.contains("接点=") {
+            return fallback
+        }
+        if ThinkFilter.metaScore(text) >= 2 || ThinkFilter.looksLikeThink(text) {
+            return fallback
+        }
+        return text
+    }
+
+    /// The checklist as one steering line for the reply
+    /// prompt. Long turns get all three rows; short
+    /// turns one line (kind + point), since the strong
+    /// prefill already aims the opening.
+    static func checklistLine(_ checklist: ThinkChecklist) -> String {
+        if checklist.isShort {
+            return "先想再说：这句是「\(checklist.kindLabel)」，接点是「\(checklist.point)」。开口就接住接点，别复述这行清单。"
+        }
+        return "先想再说（清单）：类=\(checklist.kindLabel)；前情=\(checklist.contextLabel)；你上一句主张=「\(checklist.previousClaim)」；绑住=\(checklist.bindingTarget)；接点=「\(checklist.point)」。开口先接住接点再展开，1–3句口语；清单是心里过的，不许说出口、不许复述。"
+    }
+
+    /// Keywords the point check looks for in the reply:
+    /// the point's core phrase plus class must-words
+    /// (a date correction must say the time back, a
+    /// progress answer must carry a progress word).
+    static func pointKeywords(_ checklist: ThinkChecklist,
+                              userText: String) -> [String] {
+        var words: [String] = []
+        let core = String(checklist.point.filter {
+            !"的了呢啊吧吗，。！？!?…、；：·~ \t\n\r".contains($0)
+        })
+        if core.count >= 2 { words.append(core) }
+        if checklist.point.count >= 2, checklist.point != core {
+            words.append(checklist.point)
+        }
+        switch checklist.kindLabel {
+        case "日期纠正":
+            words += ["前几天", "记混", "说错", "不是今天"]
+        case "纠正":
+            words += ["说错", "改过来", "听岔", "记混"]
+        case "质疑编造":
+            words += ["编的", "收回", "瞎编", "我编"]
+        case "催进度":
+            words += ["在弄", "没卡", "还没", "进度", "在跑"]
+        case "短数字":
+            if let token = ThinkFilter.anchorToken(userText) {
+                words.append(token)
+                words += ["数到", "跟上"]
+            }
+        case "问记忆":
+            words += ["记得", "记着", "刚说"]
+        case "问能力":
+            words += ["能", "做不到", "做到"]
+        default:
+            break
+        }
+        var seen = Set<String>()
+        return words.filter { seen.insert($0).inserted }
     }
 
     // MARK: - Reaction mode (co-browsing bubble)
@@ -1619,9 +2004,12 @@ enum PromptBuilder {
     /// The only per-minute line; lives in the dynamic tail so the
     /// static prefix (and its KV cache) survives across turns.
     private static func timeLine(now: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm EEEE"
-        return "现在是 \(formatter.string(from: now))。"
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "zh_CN")
+        day.dateFormat = "yyyy-MM-dd EEEE"
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "zh_CN")
+        clock.dateFormat = "HH:mm"
+        return "今天是 \(day.string(from: now))，现在 \(clock.string(from: now))。只有今天发生的事才说今天；以前的事说清是哪天或几天前，拿不准就不用时间词。"
     }
 }
