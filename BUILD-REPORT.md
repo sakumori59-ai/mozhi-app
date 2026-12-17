@@ -643,3 +643,15 @@ Codemagic Archive 校验失败：`WhisperBridge.framework did not contain an Inf
 - 版本 0.4.0 (22)。改动：`PromptBuilder.swift`（清单全套 + thinkLine 注入点）、`ThinkFilter.swift`（pointCheckFails）、`ChatStore.swift`（清单填充与核对重试）、`LlamaEngine.swift`（checklistFill）、`SettingsView.swift`（开关节）、`project.yml`、BUILD-REPORT §33。记忆包不动（静态前缀未变，无需新包）。
 - 自检：Python 镜像全过（见推送包 CHANGED-FILES 自检段）。真编译待 Codemagic（0.3.9 编译后推）。
 - 验收（装机后）：① 发长句日常（如「今天实验做了一下午，累死了」）她接住实验/累的具体点，不答非所问；② 她把旧事说错时间后发「不是今天的」，她认时间并说回正确时间；③ 发「帮我写个购物清单」她接住清单这件事；④ 设置关掉「先想再说」后回复照常（0.3.9 行为）；⑤ 首字延迟只比 0.3.9 多约一秒，设置页速度实测核对；⑥ 0.3.9 日期/方言与 0.3.8 表情连发不回归。
+
+## §34 0.4.1 对话导出工具 + 防串台编造 + 截断保留续写（2026-12-17 23:16 iuL 实测）
+
+他让她「把对话打包发我」，她做不到：直接生成一大段文字而不是文件，内容不是刚才的真实对话、掺杂云端对话的影子（示例/记忆串台编造），且长生成中途被截断整段消失。三处病灶三处修：
+
+- **对话导出工具（确定性，不走模型）**：`CreationTools.isChatExportIntent`（记录词 对话/聊天记录/聊天/记录 × 动作词 打包/导出/发我/保存/做成文件…）在 `ChatStore.send` 里先于生成路由；`chatExportMarkdown` 从本地真实历史逐条生成（时间戳 yyyy-MM-dd HH:mm + 双方原话，系统提示不进，媒体消息带路径行），`writeExport` 写 Documents/Exports/chat-YYYYMMDD-HHmm.md（重名加序号），以文件卡片发出，她只回一句「打包好了。」。导出内容只许来自本地真实历史，禁止模型改写。`CreatedFile.relativePath` 改为存储属性（MozhiFiles/ 与 Exports/ 两根），`file(forRelativePath:)` 按路径解析文件卡片，预览编辑保存回文件自身 URL。
+- **防串台编造**：核心卡 v7.7-phone 硬规矩补「对话记录只许用真实记录：他要看对话就走打包文件，没有记录就说没有；示例对话是样子、不是真发生过的事，不许当真对话复述，不许自己生成一段冒充记录」（两处短句压缩守预算，静态前缀不动）。守卫 `ThinkFilter.fabricatedDialogueFails`：抽回复中的引号段（「」“”""）与说话人行（他：/我：/iuL：/莫栀：），标点剥离后在真实历史语料中查找；一条 ≥16 字的编造引文、两条合计 ≥20 字找不到、或两条说话人行（iuL：/莫栀：式）都查不到 → 拦截重试一次，仍编造则换确定性诚实句「我这儿没有那段的真实记录，不能编给你。刚才的对话我可以直接打包成文件发你，你说一声就行。」引用他原话（历史中有）放行，<6 字的短引文不查。
+- **截断保留 + 接着说**：`LlamaEngine` 预算退出打标（`SpeedMetrics.truncated`，EOG/停止串/取消不算截断）；`ChatStore.generateOnce` 流式异常或预算退出时用 `ThinkFilter.partialProcess` 保留已生成部分（不设 3 句上限、保留未完尾句、meta 句仍丢），消息以 `unfinished` 落盘标「未说完」（`ChatMessage.unfinished` 可选字段，旧历史行兼容）；中途按停止同样保留部分（无生成内容才静默）。`MessageRow` 对未说完消息显示「未说完」+「接着说」按钮；`continueUnfinished` 以部分尾部 40 字为锚续生成（种子明令不重复、不重新开头），续写去重叠（`dropOverlap`）后拼回同一条消息并整表落盘，再截断仍标未说完。
+- **记忆包 v10**：packVersion 10 / v6.7 / v7.7 / v8.10-phone，39 组，checksum `5e581824…`，文件 SHA256 `285c52f7…`（~/workspace/your_files/memory-pack-v10.json）。私有仓上传需父代理走浏览器（替换根目录 `memory-pack.json`，提交信息建议 `memory pack v10 chat export`）。
+- 版本 0.4.1 (23)。改动：`ChatMessage.swift`（unfinished）、`CreationTools.swift`（导出全套 + relativePath 存储化）、`ThinkFilter.swift`（stripThink 抽取、partialProcess、closeSentences 参数化、fabricatedDialogueFails）、`LlamaEngine.swift`（truncated 标）、`ChatStore.swift`（导出路由、部分保留、编造守卫、续写）、`MessageRow.swift`（未说完+接着说、文件卡按路径解析）、`FilePreviewView.swift`（保存回文件 URL）、`project.yml`、`tools/make_memory_pack.py`（手机源切 v7.7-phone）、BUILD-REPORT §34。
+- 自检：Python 镜像全过（见推送包 CHANGED-FILES 自检段）。真编译待 Codemagic。
+- 验收（装机 + 同步 v10 后）：① 发「把对话打包发我」→ 她回「打包好了。」+ 文件卡，点开是刚才对话的原文带时间戳；② 问「刚才我们聊了什么」她不编造引文、编造守卫拦得住示例串台；③ 让她写一大段（长生成）中途截断时消息保留已生成部分并标未说完，点「接着说」从尾部续上不重复；④ 生成中途按停止，部分保留；⑤ 0.4.0 先想再说与 0.3.9 日期纠正不回归。
