@@ -11,8 +11,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.2.6"
-    CURRENT_PROJECT_VERSION: "8"
+    MARKETING_VERSION: "0.2.7"
+    CURRENT_PROJECT_VERSION: "9"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
@@ -122,6 +122,8 @@ targets:
         # permission strings are required.
         NSMicrophoneUsageDescription: 莫栀听你说话时需要用麦克风转文字。
         NSSpeechRecognitionUsageDescription: 莫栀把你的话转成文字时需要语音识别。
+        # GIF page saves finished GIFs into the system photo library.
+        NSPhotoLibraryAddUsageDescription: 莫栀把做好的 GIF 存进你的相册时需要这个权限。
         # Model files (2.5–3.2 GB GGUF) live in Documents; expose them
         # in the Files app so iuL can drop a model in by hand.
         UIFileSharingEnabled: true

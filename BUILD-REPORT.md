@@ -153,3 +153,302 @@ phone-app/
 3. 有声状态：视频出声时显示「有声（电平 …）」；点视频静音或暂停后显示无声及原因；全程 iuL 听到的声音不中断、不变小（重点验：跨域非 CORS 站点应显示「未接管音频路径，测不到电平」且声音正常）。
 4. 截不到帧的站（如跨域污染/受保护内容）：气泡如实显示「这站截不到帧：…」，无假图；字幕/正文仍可读。
 5. 非视频页点「看看画面」→ 显示「这页没有能截帧的视频」，不崩、不误报。
+
+## 10. 真转写层（2026-12-16 晚，iuL 定：现在就做上）
+
+版本 0.2.1 (3)。浏览器陪刷从「读字幕/弹幕 + 有声无声」升级到真听懂：抓当前视频音频 → 本机 whisper 转文字 → 进气泡与 BrowserSnapshot.engineContext()。
+
+### 11.1 音频抓取（BrowserTool.captureAudioWindow，JS 注入）
+- 定位主 <video>（同 §9 选择逻辑）；`video.mediaKeys` 非空（DRM/EME）直接标注不支持，不抓。
+- 候选地址：currentSrc/src/<source> + performance 资源条目里的 m3u8/mpd/m4s/mp4/m4a/aac/mp3。
+- HLS：fetch 播放列表（先 credentials include、失败 omit）；master 优先 EXT-X-MEDIA 音频轨，其次含 mp4a/aac 的最低码率 variant；media 列表按 currentTime 取最近约 30 秒窗口（VOD 按时间轴、直播取尾部），fMP4 带 EXT-X-MAP init 段；分片总量上限 8MB，超限截断并标注。
+- DASH/m4s（B 站 MSE 类）：取音频向分片地址，init 段 + 按时长比例估算的窗口字节段拼接；拼不出完整窗口如实标注。
+- 渐进式 mp4/m4a/aac/mp3：Content-Range 探测总长；整段 ≤8MB 直接抓整段，否则按时长比例 Range 抓窗口段；站点忽略 Range 且整段过大时标注。
+- 跨域 fetch 被 CORS 挡：标注「这站抓不到音频流：…」，不绕过。只抓当前播放页、一次一个窗口，不批量下载。
+- HLS 纯函数（mozhiParseMaster/mozhiPickVariant/mozhiParseMedia/mozhiSelectWindow/mozhiConcatBase64，代码内 MOZHI-HLS-TEST 标记段）已用 node 假数据实测：音频轨优先、最低音频 variant、VOD 60–90s 窗口选段、直播尾部窗口、8MB 截断、base64 往返，全部通过。
+
+### 11.2 解码（TranscribeService.AudioDecoder）
+- 抓到的字节写临时文件 → AVAssetReader 直读 16kHz 单声道 Float32 PCM；直读失败（部分 TS/fMP4 拼接）走 AVAssetExportSession 转 m4a 再读。临时文件用完即删（defer），音频不出本机。
+- 无音频轨/解码失败/空音频分别如实报错，不给假文本。
+
+### 11.3 转写（TranscribeService）
+- whisper.cpp 官方 SwiftPM 包（ggml-org/whisper.cpp，branch master，project.yml packages 声明、target 依赖 whisper）；WhisperEngine actor 串行调用 C API（whisper_init_from_file_with_params / whisper_full，greedy、language=zh、no_context），上下文按模型路径缓存。
+- 模型导入与 LLM 同路线：电脑下好 ggml-*.bin 传手机，设置页「听懂视频声音（whisper）」导入到 Documents/Models（推荐 ggml-small.bin）；选型优先 small>base>tiny；Files App 拖入 Documents 的 ggml-*.bin 同样被扫描。
+- 无模型回退：SFSpeechRecognizer zh-CN 对 PCM 缓冲识别（支持时 requiresOnDeviceRecognition），30 秒超时、未授权/不可用如实标注并提示导入 whisper 模型。
+- 降级矩阵：无视频→「这页没有能抓音频的视频」；DRM→「加密播放，抓不到音频流」；CORS→「这站抓不到音频流：…」；超 8MB→截断标注；解码失败→「这段音频解不开：…」；whisper 无内容→「没听出内容」；无模型→系统识别兜底或提示导入。
+
+### 11.4 气泡整合
+- 媒体面板新增转写区：状态行（窗口说明如「最近约 30 秒（00:12–00:42）」+ 引擎名）+ 转写文本（可选中复制）。
+- 「听听在说什么」按钮：抓取→转写→显示；「自动听声转写」开关默认关，开后播放中每 30 秒转一段（省电默认关）。
+- BrowserSnapshot 新增 transcript/transcriptStatus，engineContext() 含「声音转写」行，引擎接线后她按转写内容反应。
+
+### 11.5 真机验收点
+1. B 站无字幕视频播放中点「听听在说什么」→ 出现最近约 30 秒转写文本，内容与人声大致对应，状态行带窗口与引擎名。
+2. 加密站（如 DRM 播放页）→ 显示「加密播放（DRM），抓不到音频流」，无假文本。
+3. 跨域抓不到的站 → 显示「这站抓不到音频流：…」，字幕/截帧功能不受影响，iuL 听到的声音全程正常。
+4. 未导入 whisper 模型时 → 走系统离线识别出文本，或如实提示导入模型；导入 ggml-small.bin 后状态行变「已就绪」、转写引擎名变 whisper。
+5. 开「自动听声转写」→ 播放中每约 30 秒更新一段；关开关后停；暂停时不转。
+6. 临时文件清理：转写后 app 临时目录无 mozhi-audio-* 残留（文件 App 不可见、重启后无残留）。
+7. 已知风险：whisper.cpp C API 按 master 现行签名（whisper_context_default_params / whisper_init_from_file_with_params / whisper_full）；首编若符号漂移按日志对齐。Content-Range 头被 CORS 隐藏时 DASH/渐进式窗口估算降级为如实报错。B 站 m4s 拼接为启发式，解不开时标注「分片拼不出完整窗口」类原因，不假装听懂。
+
+## 11. 反应快速度层（2026-12-16 晚，iuL 追加：反应要和云端差不多快）
+
+只改 LlamaEngine / ChatStore / PromptBuilder / SettingsView 四个文件（转写层文件未动）。
+
+### 11.1 Prompt 前缀 KV 缓存
+- PromptBuilder 新增 `buildParts`：静态前缀 = system（事实卡+文件约定+今日状态行）+ 全部示例；动态尾巴 = 时间行（单独 system 轮）+ 历史 + 核心卡 + 本轮输入 + think 锚点。拼接结果与旧 `build` 等价（仅时间行位置从 system 轮内移到尾巴首轮），`build` 保留为 parts.full。
+- 引擎：静态前缀 prefill 一次后用 `llama_state_seq_get_data` 存内存、并 `llama_state_seq_save_file` 落 `Documents/Cache/prefix-<hash>.bin`；后续生成先 `llama_memory_clear` 再 `llama_state_seq_set_data` 恢复，只 prefill 尾巴。冷启动走 `llama_state_seq_load_file` 并校验文件内 token 列表与当前前缀 tokenize 结果完全一致才用。缓存键 = SHA-256（模型路径+前缀全文）：记忆包版本变化必然改变前缀文本 → 自动失效重建；旧状态文件只留当前一份。任何缓存失败降级为整段 prefill（旧行为），不影响正确性。
+- 风险点（真机首编验证）：`llama_batch_get_one` 在状态恢复后按 seq 当前最大位置续排 token 位置（llama.cpp 现行语义）；若首编/真机出现位置错乱（回复明显跑偏且缓存命中时才有），回退开关是删 Cache 目录并停用恢复路径。
+
+### 11.2 反应模式（陪刷气泡）
+- `PromptBuilder.buildReactionParts`：精简核心卡（陪刷口径+核心卡前 400 字）+ 页面快照 ≤800 字 + 转写/字幕 ≤300 字；think 预闭合（`<think>他刚才说的我听懂了。</think>`），首个生成 token 即正文。
+- `ChatStore.react(pageTitle:pageText:captions:transcript:)` 流式写入 `reactionText`（`isReacting` 状态），新反应取消旧反应；与聊天共用引擎串行队列，气泡反应不杀正在进行的聊天生成。反应不进聊天记录、不朗读。
+- BrowserView 接入方式（本轮未改 BrowserView，避免与转写层冲突）：气泡「看看这页/看看画面」拿到快照后调用 `chatStore.react(...)`，气泡文本绑定 `chatStore.reactionText`；ChatStore 已在根视图注入（MozhiApp @StateObject），BrowserView 加 `@EnvironmentObject` 即可。
+
+### 11.3 流式与打断
+- 聊天与反应共用节流：首个可见正文立即上屏，后续刷新按约 30ms 合并，避免逐 token 重绘卡顿。
+- 打断：停止键取消任务+引擎取消标志；引擎每轮生成开头统一 memory_clear+前缀恢复，取消后 KV 状态干净，下一轮可直接继续。
+
+### 11.4 速度档位与实测
+- 设置「反应速度」：快（默认）= 优先 Q4 模型文件（多个模型时选文件名含 Q4 者）+ 气泡上限 80 token；均衡 = 当前选定模型 + 120 token。设置文案注明「Q4 比 Q6 快约三成，为估算，真机实测后修正」。聊天预算两档不变（448）。
+- 引擎计时埋点：预填充 ms（缓存恢复+尾巴 prefill）、首字 ms、tok/s、提示/生成 token 数、缓存命中与否；每次生成后写入 UserDefaults，设置「速度实测」显示最近一次真实数据（无数据时显示未测文案，不预填假数）。目标：气泡反应首字 <1.5s（真机实测为准）。
+
+### 11.5 真机验收点
+1. 冷启动首聊：设置「速度实测」有数据，缓存显示未命中（已重建）；第二轮同话题首字明显变小且缓存命中。
+2. 杀进程重开再聊：首轮即缓存命中（状态文件恢复）。
+3. 导入新记忆包后首聊：缓存未命中重建，回复口径为新包；第二轮命中。
+4. 陪刷气泡：点反应后首字 <1.5s（以实测数据为准记录），全文 1–2 句；连续点两次只留第二次反应。
+5. 生成中点停止 → 立刻再发一句，回复正常不串话。
+6. 快/均衡切换：快档多模型时用 Q4 文件；气泡长度上限随档位变化（80/120 token）。
+
+## 11. 能力补全层（0.2.2，本轮）
+
+iuL 定调「该做的要都能做」：把云端莫栀的日常能力补齐到手机版，每项协议化、引擎可调用、UI 入口齐全；做不到的如实标注，不假装。
+
+### 11.1 提醒与主动消息（ReminderService）
+- UNUserNotificationCenter 本地通知。她的提醒走聊天约定 ```remind:yyyy-MM-dd HH:mm|内容```（也支持只写 HH:mm=今天/明天），ChatStore.deliver 提取后弹确认（与写文件同规矩，他点头才生效）；iuL 也可在「提醒与问候」页自己加/删。
+- 每日早晚主动问候：本地通知，时间在 08:00–11:00 / 19:00–21:30 窗口内随机（启动时重排未来 7 天，每天随机分钟，不固定）；通知文案是她口吻的短句，点开进聊天她主动开口（ChatStore.handleNotificationTap 生成问候并朗读）。设置页有开关与权限请求；通知被系统关掉时状态行如实说明。
+- 提醒持久化 Documents/reminders.json；通知点击走 UNUserNotificationCenterDelegate → pendingTap → ChatView 消费。
+
+### 11.2 文档生成 PDF（PDFExporter）
+- CreationTools.exportPDF：Markdown → PDF（UIGraphicsPDFRenderer，A4、标题/段落/列表/清单 ☐☑/等宽代码块，自动分页），PDF 落在 MozhiFiles/ 同名 .pdf。文件预览页工具栏加「导出 PDF」，导出后变分享按钮；.md/.txt/.pdf 均可系统分享。
+
+### 11.3 联网查证（WebSearchTool）
+- 选 DuckDuckGo HTML 端点（html.duckduckgo.com）：免 key、免登录、结果标记 result__a/result__snippet 稳定易解析（Bing 需 key 或页面结构多变，故选 DDG）。
+- 引擎约定 ```search:关键词```：查完把带编号来源（标题+摘要+链接）发到对话里，她据此回答；链接在消息里可点，ChatView 用 openURL 拦截进小电脑浏览器打开。输入区放大镜按钮开 SearchView 手动查，结果点开同样进内置浏览器。无网/HTTP 错误/解析失败分别如实标注，不编来源。
+- DDG 解析纯函数已用等价正则实测（uddg 重定向解码、标签剥离、实体还原）。
+
+### 11.4 视觉接口（VisionService）
+- 协议 VisionServicing.describe(image:prompt:)；真实路线 llama.cpp mtmd（视觉 GGUF + *mmproj*.gguf 投影器），模型文件与 LLM 共用 Documents/Models 导入口，设置页「看懂图片（视觉）」识别并列出视觉/投影器文件，状态行分档如实（都没导入/差投影器/差模型/文件齐了待接线）。
+- 本轮 mtmd Swift 绑定未接：PlaceholderVisionEngine 如实回「视觉模型还没导入，我看不懂画面，请他描述」，绝不编造描述。UI 已通：聊天输入区相册按钮发图（存 Documents/Images，消息带图）→ 她走视觉接口回复；浏览器气泡「让她看看」截当前帧喂视觉接口。mtmd 绑定接上后 describe 切真实引擎，UI 不用改。
+
+### 11.5 唱歌播放（SongLibrary）
+- Documents/Songs 扫描（mp3/m4a/wav/flac/aac），AVAudioPlayer 播放/暂停/拖进度，后台播放（UIBackgroundModes audio）。聊天约定 ```song:歌名```：她选歌→消息+自动播放+打开播放器页；设置页「她唱的歌」入口。生成新歌仍在电脑端（ACE+RVC），界面与她的口径都照实说，歌文件靠电脑同步进 Songs 文件夹。
+
+### 11.6 今日视图（TodayView）
+- 聚合今天的提醒 + 所有文件里未勾选的清单项（点选直接回写文件）。入口：文件页右上角日历按钮、设置页「今日」。
+
+### 11.7 能力自述同步
+- PromptBuilder 静态 system 行新增四条约定（提醒/查证/唱歌/视觉如实）+ PDF 导出说明，与手机核心卡口径一致：未导入的视觉不许假装能用、没网不许编来源、新歌在电脑生成照实说。
+
+### 11.8 真机验收点
+1. 聊天里说「明天九点提醒我吃药」→ 她发提醒块→弹确认→点「设上」→ 到点通知响，点开进聊天她主动提醒。
+2. 设置「提醒与问候」允许通知后，早晚问候开关开着，第二天窗口内收到她的通知，点开她先开口。
+3. 打开任意 .md 文件点导出 PDF → 生成 PDF 并可分享打开，标题/清单/代码排版正常、多页不截断。
+4. 输入区放大镜查「栀子花花期」→ 出带链接结果，点结果进内置浏览器打开；飞行模式查 → 如实说没网。
+5. 聊天里让她查证（如「查一下今天天气」走 search 约定）→ 对话里出现带来源链接的结果，点链接进浏览器。
+6. 相册发一张图给她 → 图出现在对话，她如实回看不懂并请描述（视觉模型导入并接线后此条改判真描述）。
+7. 浏览器视频页点「让她看看」→ 截帧后她如实说明看不懂画面（同上），字幕/转写不受影响。
+8. Songs 文件夹放一首 mp3 → 设置「她唱的歌」能播/暂停/拖进度；聊天说「唱歌」→ 她选歌自动播放并打开播放器。
+9. 写一份带清单的文件 → 「今日」出现未勾选项，点选后文件里同步勾上；今天的提醒也在今日页。
+
+### 11.9 仍做不到的硬限制（如实）
+- 视觉真看图：mtmd Swift 绑定未接（文件导入与 UI 已通）；接上前她看不懂任何图/帧，只靠字幕、转写、正文。
+- 唱歌生成：手机端不生成新歌（ACE+RVC 在电脑），只播放同步过来的歌。
+- 查证依赖网络与 DDG 可达性；被墙/限流时如实报错，不绕过。
+- 通知依赖系统权限；用户关掉通知后提醒不响（状态行会明说）。
+- iOS 沙盒：接管别的 app、系统级操作仍做不到（与既有结论一致）。
+
+## 12. 翻唱转换（2026-12-16 晚，iuL 定：手机做翻唱转换）
+
+导入歌曲 → 她换成自己的声音唱，全部在手机上完成。新增 `Services/CoverService.swift`（管线+分轨/RVC 引擎+模型仓）与 `Views/CoverView.swift`（翻唱页）；入口：歌单页左上角「翻唱」、设置「翻唱模型」、聊天里她用 ```cover:歌名``` 打开翻唱页。成品进歌单，聊天里以音频卡片出现（播放/分享）。
+
+### 12.1 管线与接口
+- 导入：fileImporter 选音频（mp3/m4a/wav 等），拷入 `Documents/Songs/source/`。两种模式：整曲（需分轨模型）/ 分轨（分别导入人声轨+伴奏轨）。
+- 分轨 `SeparationEngine`：`CoreMLDemucsEngine`（HTDemucs CoreML）输入 `audio` [1,2,343980] Float32（7.8s@44.1k），输出 `vocals`/`accompaniment` 同形；50% 重叠分块 + 三角窗 overlap-add，进度回调。无模型 `PlaceholderSeparationEngine` 如实提示「分轨模型待导入，可先用分轨模式」。
+- 变声 `RVCPhoneEngine`：`CoreMLRVCEngine` 三段 CoreML——`contentvec`（`audio` [1,T] 16k → `features` [1,F,768]，50fps）、`rmvpe`（`audio` [1,T] → `f0` [1,F2] Hz，100fps，Swift 侧对齐到特征帧并按半音偏移缩放）、`generator`（`features`+`f0` → `audio` [1,F*800] 40kHz）。15s 窗口 + 100ms 拼接交叉淡化。index 检索：可选 `rvc-index.bin`（Float32 [N,768]），vDSP 矩阵乘算余弦、top-8 softmax 加权混合（N 上限 30000，超限抽样并标注）；无 index 文件时 index 强度按 0 处理并在设置里明示。清音帧（f0=0）保留原始特征（protect 语义）。无模型 `PlaceholderRVCEngine` 如实提示。
+- 参数（默认值 = 电脑校准）：音高偏移 +3 半音（-12..+12）、index 0.70（0..1）、人声 -3dB、伴奏 -12dB。
+- 混音导出：转换人声 40k→44.1k（AVAudioConverter sinc 重采样）与伴奏 44.1k 立体声对齐混音（限幅 ±1）→ WAV 中间文件 → AVAssetExportSession AppleM4A → `Documents/Songs/<歌名>-莫栀翻唱.m4a`（重名加序号），进 SongLibrary 可播放/分享。
+- 进度与取消：分段进度（分轨/特征/音高/合成/混音/导出）+ 总进度条；取消走 Task 取消检查点（分块/窗口边界），临时目录 `mozhi-cover-*` defer 清理。
+- 模型接口校验：加载时按 `modelDescription` 核对输入/输出名，对不上时报错并列出模型实际的接口名，不硬跑。
+
+### 12.2 模型包清单（电脑转换 → 传手机导入）
+| 文件 | 位置 | 接口 |
+|---|---|---|
+| `demucs*.mlmodelc` | Documents/Models/ | in `audio`[1,2,343980]；out `vocals`/`accompaniment` |
+| `contentvec.mlmodelc` | Documents/Models/rvc/ | in `audio`[1,T]；out `features`[1,F,768] |
+| `rmvpe.mlmodelc` | Documents/Models/rvc/ | in `audio`[1,T]；out `f0`[1,F2] |
+| `generator.mlmodelc` | Documents/Models/rvc/ | in `features`[1,F,768]+`f0`[1,F]；out `audio`[1,F*800] |
+| `rvc-index.bin`（可选） | Documents/Models/rvc/ | Float32 [N,768] 特征库（由 PC 端 RVC index 导出） |
+
+设置「翻唱模型」导入：RVC 按文件夹整包导入（或逐个文件），分轨模型单独导入；导入后逐件校验齐全性并显示状态。
+
+### 12.3 PC 端 CoreML 转换步骤概要（DeepSeek/云端产出）
+1. 环境：Python + coremltools（≥7）+ torch；统一 `compute_precision=ct.precision.FLOAT16`、最小部署 iOS17，输入输出名与上表严格一致（转换时用 `inputs=[ct.TensorType(name="audio", shape=...)]` 定名，动态长度用 `ct.RangeDim`）。
+2. HTDemucs：从 demucs 官方权重导出核心网络（去掉分块逻辑，分块在 app 侧做）；导出包装层输出 vocals 与 accompaniment（= drums+bass+other 之和）两路；torchscript/trace 后 `ct.convert`。
+3. ContentVec（HuBERT-large 特征层）：只保留特征提取（RVC 用的 vec-768-layer-12 输出），输入 16k 波形 [1,T]（T 动态 16000..240000），输出 [1,F,768]。
+4. RMVPE：官方 rmvpe 模型导出 mel+F0 头，输入 16k 波形，输出逐帧 F0（Hz，100fps，清音帧 0）。
+5. Generator：`mozhi_rvc.pth` 的生成器（SynthesizerTrnMs768NSFsid 推理部分）导出：输入特征 [1,F,768] + F0 [1,F]，内部做 NSF 激励与 HiFi-GAN 上采样，输出 40k 波形 [1,F*800]；F 动态（50..750）。
+6. index：把 PC 端 `mozhi_rvc.index` 的特征向量导出为 Float32 裸文件 `rvc-index.bin`（[N,768] 行主序）。
+7. 验收：转换产物先在 PC 上用 coremltools 预测与 PyTorch 输出做数值对照（特征/F0/波形相关性），再传手机导入；接口名对不上时 app 会报错列出实际接口名，按此修正转换脚本。
+
+### 12.4 真机验收点
+1. 分轨模式：导入双轨 → 开始翻唱 → 进度分段走完 → 成品播放，人声是她的音色、伴奏对齐；改音高 ±12 听得出升降，改 index 0/1 听得出贴合度变化，改音量滑杆生效。
+2. 整曲模式无分轨模型 → 如实提示「分轨模型待导入」，不假装分轨；导入 demucs 模型后整曲可走通。
+3. 无 RVC 模型点开始 → 如实提示三件套缺哪件；导入模型包后状态行变就绪。
+4. 转换中点取消 → 停在当前段、临时文件无残留、歌单无半成品。
+5. 聊天里说「翻唱一首」→ 她打开翻唱页；成品点「发到对话」→ 聊天里出现音频卡片可播放/分享。
+6. 已知风险：CoreML 接口名/形状按上表约定，首编与真机以模型实际接口为准（app 已做校验与报错）；长歌（>6 分钟）内存峰值真机实测，分块已按 15s 窗口控制；index 检索为端侧近似（top-8+softmax），与 PC 端 faiss 结果不完全一致，音色以真机听判为准。
+
+## 12. 她自己实时看：自动观看模式（2026-12-16 晚，iuL 指出「她看不是她自己实时看而是我给她看」）
+
+问题：此前陪刷要 iuL 点「看看画面」她才看。本轮改为她自己持续看、主动反应，手动按钮保留为立即叫她的入口。
+
+### 12.1 触发逻辑
+- 自动观看默认开（气泡「她自己看」开关，AppStorage 持久化）。浏览器页每 2 秒轮询 `mediaStatus()`；检测到视频播放即进入自动观看：每 5 秒抓一帧（`captureVideoFrameResult`）、每 15 秒刷新字幕/弹幕/音频状态、转写沿用既有 30 秒自动转写循环（开关开时）。
+- 变化判定（与她上次反应的基线比，不是与上一 tick 比）：帧指纹（32×32 灰度，`BrowserTool.frameFingerprint`）平均差 ≥0.06、或新字幕、或新弹幕、或新转写文本到达。任一成立且冷却已过 → 组装快照（标题+正文+字幕/弹幕+转写+变化说明）调用 `chatStore.react(...)` 流式进气泡。
+- 首帧即反应：视频从暂停/无到播放的第一个 tick 强制抓帧+抓字幕+立即反应（不受冷却限），打开视频几秒内她先开口。
+- 冷却：主动反应间隔 ≥15 秒（与小手陪刷规矩一致）；弹幕单独变化（画面静止、无新字幕/转写）走 45 秒长冷却，免得她念弹幕流。基线只在反应时更新，被冷却挡下的变化在冷却过后仍算数。
+- 立即入口（不受冷却限）：点「看看画面」「看看这页」、气泡里打字发给她（新增输入框，他的话以 userNote 进反应提示）、手动转写出文本后。
+- 停：视频暂停即停抓帧与反应（状态行「视频停着，她等着」）；切页（host+path 变化）重置基线；切后台停、回前台续（scenePhase 进 task id）；关气泡或关开关即停。
+- 气泡：反应流式逐字上屏（绑 `chatStore.reactionText`，无反应时回退静态文案）；缩略图自动更新为最新帧（点开大图）；状态行「她在看 · 刚抓帧 HH:mm:ss」；「反应念出声」开关（默认开，仍受朗读总开关闸）。
+
+### 12.2 降级与省电
+- 抓帧连续失败 2 次 → 降级：状态行「这站截不到帧，她靠字幕和转写跟」，反应由字幕/弹幕/转写变化驱动，帧每 30 秒重试一次（播放器可能换到可截的流）。
+- 参数集中在 `AutoWatchConfig`（BrowserTool.swift）：轮询 2s、抓帧 5s、字幕 15s、冷却 15s、弹幕冷却 45s、变化阈值 0.06、失败上限 2、降级重试 30s，真机可调一处。
+- ChatStore.react 最小扩展：新增 userNote/frameNote/speakAloud 参数（默认空/false，旧调用不变）；PromptBuilder.ReactionContext 同步加两字段，提示里以【变化】【他刚说】出现。
+
+### 12.3 真机验收点
+1. 打开 B 站视频不碰手机：5 秒内气泡出现她第一句反应，状态行「她在看」带抓帧时间，缩略图是当前画面。
+2. 画面切换（切镜头/跳进度）：她在下个冷却窗内跟上新画面反应；静止画面+无新字幕时她不刷屏。
+3. 弹幕密集的视频：她不会每 15 秒念弹幕（弹幕单独变化走 45 秒冷却）。
+4. 暂停视频：她停反应、状态行「视频停着」；继续播放后她续上。
+5. 气泡里打字「这个好笑」发送：她立刻回应且话里接得住这句（不受冷却限）。
+6. 截不到帧的站：状态行如实降级，字幕/转写变化仍能触发她反应，无假图。
+7. 关「她自己看」：回到手动，点「看看画面」才抓帧；切后台再回来她续看。
+8. 开朗读总开关+「反应念出声」：反应念出声；关任一开关即不念。
+
+## 13. 编译修复：SPM 依赖改 XCFramework（2026-12-16 晚，版本 0.2.3）
+
+### 13.1 失败根因
+Codemagic 首编在 SPM 依赖解析阶段失败：`ggml-org/llama.cpp` 与 `ggml-org/whisper.cpp` 仓库根目录都没有 `Package.swift`，SwiftPM 无法把它们当包解析（project.yml 里 `packages:` + `branch: master` 的声明从一开始就走不通）。两仓的官方分发方式是每个 release 附带的预编译 XCFramework。
+
+### 13.2 修复路线
+- `project.yml`：删除 `packages:` 声明；依赖改本地 XCFramework（`Frameworks/llama.xcframework`、`Frameworks/whisper.xcframework`，`embed: true`）。版本号升 0.2.3 (5)。
+- `codemagic.yaml`：Archive 前新增下载步骤。资产名带版本号（`llama-<tag>-xcframework.zip`），`releases/latest/download/<资产名>` 形式用不了，脚本先解析 tag 再下载：llama 读 latest release 的 `nightly-tag.txt` 得到 b-tag（2026-12-16 实测：latest 是 v1.1.1 标记版、只有该文件；b13099 资产实测 200）；whisper 取 latest tag 后 HEAD 校验资产（实测 v1.9.5/v1.9.6 无 xcframework 资产、404，v1.9.1 有、200）。校验不过回退固定已知好 tag（llama b13099 / whisper v1.9.1）；最终下载失败 `set -euo pipefail` 让构建明确报错。zip 内 bundle 在 `build-apple/` 下，脚本用 find 定位后拷到 `Frameworks/`，并校验 `ios-arm64` slice 存在。
+- `Frameworks/` 进 `.gitignore`（只留 `.gitkeep`），构建时下载、不进仓。
+- 模块名已实测（下载官方 zip 验 modulemap）：`framework module llama`、`framework module whisper`，代码 `import llama` / `import whisper` 不变。llama xcframework 只有 ios-arm64 + macos slice（无模拟器 slice；本构建是 generic/platform=iOS 真机 archive，不受影响）。
+
+### 13.3 C API 符号对齐（对 release 头文件逐个核对）
+- llama（b13099 头文件）：代码用到的 22 个符号 + `GGML_TYPE_Q8_0` 全部存在（`llama_model_load_from_file`、`llama_init_from_model`、`llama_get_memory`、`llama_memory_clear`、`llama_state_seq_*` 等新名）。
+- 修了三处与 release 头文件对不上的签名（旧代码按 master 印象写）：`llama_state_seq_load_file` / `llama_state_seq_save_file` 返回 `size_t` 不是 Bool（闭包改返回 Int、按 >0 判成功）；`llama_state_seq_set_data` 按头文件契约「正数=成功、0=失败」判（原代码比 `!= data.count`，改为 `== 0` 失败）。
+- whisper（v1.9.1 头文件）：8 个符号与全部 params 字段（`use_gpu`、`translate`、`no_context`、`single_segment`、`print_*`、`n_threads`、`suppress_blank`、`language`）核对无误，无需改代码。
+- 采样仍手写（重复惩罚→温度→min-p→top-p），不依赖 sampler-chain，符号漂移面已最小化。
+
+### 13.4 风险
+- 云端无 Swift 编译器：本次为 YAML 解析 + 引用/括号自检 + 头文件符号核对；真编译以 Codemagic 日志为准。
+- llama/whisper 均为动态 framework，`embed: true` 必须保留；SideStore 重签时会一并重签内嵌 framework。
+- tag 解析依赖 GitHub releases 结构；结构再变时脚本回退固定 tag 并在日志打印实际使用的 tag 与 URL。
+
+### 13.5 视觉 mtmd 绑定接通（同轮追加）
+- 前提核实：b13099 的 llama.xcframework ios-arm64 slice 含 `mtmd.h`/`mtmd-helper.h`，dylib 符号表含 `mtmd_init_from_file`、`mtmd_tokenize`、`mtmd_helper_eval_chunks`、`mtmd_bitmap_init` 等全部所需符号——不需要单独下 mtmd xcframework，也不用 vendor 源码。
+- `VisionService.swift` 新增 `MtmdVisionEngine`（actor）：加载 VL 模型（Metal 全卸载、ctx 4096、KV q8_0）→ `mtmd_init_from_file` 载 mmproj 并验 `mtmd_support_vision` → UIImage 转 RGB888（长边 ≤1024）建 `mtmd_bitmap` → `mtmd_tokenize`（ChatML 模板 + `mtmd_get_marker` 媒体标记，parse_special 开）→ `mtmd_helper_eval_chunks` 评估进上下文 → 手写采样（temp 0.7/top-p 0.9、上限 256 token、EOG 或 `<|im_end|>` 停）出中文描述。每轮看图后释放模型与上下文（聊天 4B 可能同驻，避免撞 iOS 内存上限；代价是每次看图多几秒加载，状态行已明说）。
+- 模型配对沿用既有识别：`Documents/Models` 下视觉 GGUF（文件名含 vl/vision/llava/minicpm-v）+ `*mmproj*.gguf`；配对齐了 `isReady` 才为真，缺任一半走占位如实回复。PromptBuilder 的视觉口径行改为按文件是否齐全二选一（齐了说能看懂、没齐照实说看不懂），前缀缓存键随文本变化自动重建。
+- 失败分层如实：图片读不出、模型加载失败、投影器不配对/不支持视觉、tokenize/eval 失败各自报层，不编描述。
+- 验收点：导入 Qwen3-VL-2B Q4 + 对应 mmproj 后，聊天发图她能描述画面内容；浏览器帧「让她看看」出真描述；删掉任一文件后恢复如实占位；看图期间聊天模型同驻不被系统杀（真机实测内存峰值）。
+
+## 14. 第三轮编译修复（0.2.4）
+
+Codemagic 第三轮四处错误，逐项修复：
+
+1. **CoverView fileImporter 类型不匹配**（CoverView.swift:172）：单选 fileImporter 回调是 `Result<URL, Error>`，`handleImport` 却收 `Result<[URL], Error>`。handler 改单选签名，闭包参数显式标注 `(result: Result<URL, Error>)` 消除重载猜测。
+2. **llama / whisper 的 ggml_type 冲突**：import 分布实测——`import llama` 只在 LlamaEngine、VisionService；`import whisper` 只在 TranscribeService；没有任何文件同时 import 两者。根因在整模块编译（Release archive 的 WMO）：同一 target 内所有文件的 import 合并进一个名字查找域，两框架 ggml.h 的 `ggml_type` 定义不同而撞车。修法是结构隔离：新建 `WhisperBridge` framework target，所有 whisper C 调用（WhisperEngine actor）搬入 `WhisperBridge/WhisperEngine.swift`，公开 API 只用 Swift 类型（`[Float]`/`String`），ggml 类型不跨界；app target 改 `import WhisperBridge`，永不 import whisper。whisper.xcframework 仍由 app embed（供 WhisperBridge 运行时链接），WhisperBridge 自身 embed:false。备选方案（未采用）：给 whisper 框架加模块隔离或关 WMO——前者治标、后者拖慢编译，target 隔离是根治。
+3. **SettingsView 类型检查超时**（SettingsView.swift:35）：单个 Form 表达式含 12 个 Section + 6 个 fileImporter 重载闭包，超出类型检查预算。拆法：12 个 Section 各自成为独立计算属性、行视图抽成 `modelRow`/`whisperRow`/`visionRow` 函数、6 个 fileImporter 移入独立 `ImportersModifier` 且闭包全部标注 `Result<URL, Error>`（SettingsView 的 handleImport 同步改单选签名）、alert 的 Binding 与 onAppear 抽成命名成员。顺带把两处 `.foregroundStyle(.accent)` 改为 `Color.accentColor`（前者在部分 SDK 上无此 ShapeStyle）。
+4. **AVAudioApplication 权限 API**（SpeechInputService.swift:120）：`requestRecordPermission` 是类方法，`AVAudioApplication.shared.requestRecordPermission()` 不成立。改 `AVAudioApplication.requestRecordPermission { granted in ... }` 包 withCheckedContinuation；类本身 @MainActor，续体恢复后状态更新仍在主线程。
+
+版本升 0.2.4 (6)。自检：全部 Swift 文件括号平衡、project.yml YAML 解析通过、import 分布复查（app 内仅 llama ×2 + WhisperBridge ×1，whisper 只在 WhisperBridge target）。云端无 Swift 编译器，真编译以 Codemagic 日志为准。
+
+## 15. 第四轮编译修复（0.2.5）：ggml 模块冲突残留
+
+### 15.1 残留根因
+§14 的 WhisperBridge target 隔离让 WhisperBridge 自身编译链接成功，但 MozhiApp 的 SwiftCompile 仍报 llama/whisper 两份 ggml.h 的 `ggml_type`/`ggml_op` 定义冲突。残留链有两环：其一，app target 对 whisper.xcframework 是 `embed: true` 且默认伴随链接，whisper clang 模块在 app 的模块图里；其二、也是决定性的一环：WhisperBridge 的 Swift 代码 `import whisper`，其 .swiftmodule 把 whisper 记录为必需 clang 模块——app 只要 `import WhisperBridge`，clang 导入器就必须载入 whisper 模块（载不到则报 missing required module），于是 whisper 的 ggml.h 与 llama 的 ggml.h 在同一导入会话相遇。由此，单纯给 app 改「embed 不 link」（方案 1）或改打包拷贝（方案 2）都去不掉第二环：search path 留着照样载入，search path 拿掉则 missing required module。两方案均不能单独落地。
+
+### 15.2 采用方案：C shim 静态隔离 + app embed-only（方案 3 为主、方案 1 的链接安排为辅）
+- 新增 `WhisperBridge/WhisperBridge.h`（伞头文件）：只声明自有 C 函数与不透明上下文 `WBWhisperContext`（Create/Free/Transcribe/SegmentCount/SegmentText），不 include whisper.h/ggml.h，不暴露任何 ggml 类型。
+- 新增 `WhisperBridge/WhisperShim.c`：全工程唯一 include `<whisper/whisper.h>` 的编译单元，whisper 的 ggml 只活在这个 C 编译单元里；参数与旧 Swift 实现一致（greedy、zh、no_context、suppress_blank、线程数由 Swift 侧传入）。
+- `WhisperEngine.swift` 删除 `import whisper`，改为调用 shim 的 C 函数（同 target 伞头文件对 Swift 可见）；公开 API 不变（actor + `transcribe(samples:modelPath:)`），TranscribeService 无改动。此后 WhisperBridge 的 Swift 模块只依赖自身 clang 模块（伞头文件），whisper 彻底退出 Swift 模块图。
+- `project.yml`：WhisperBridge sources 加 `headerVisibility: public`（伞头文件进公开头文件，Xcode 据此生成模块图）；WhisperBridge 继续 link whisper.xcframework（embed:false）；app target 对 whisper 改 `embed: true` + `link: false`（只拷贝进包供运行时用、不进 app 链接图）；两 target 补 runpath（app `@executable_path/Frameworks`，WhisperBridge `@loader_path/..` + `@executable_path/Frameworks`），保证运行时 WhisperBridge 经 @rpath 找到同目录的 whisper.framework。版本号升 0.2.5 (7)。
+- `codemagic.yaml` 新增 Archive 后校验步：`otool -L` 断言 app 二进制不链接 whisper.framework、WhisperBridge 二进制链接 whisper.framework、且 llama/whisper 两个 framework 都已嵌入 .app/Frameworks；图回归即构建失败。
+
+### 15.3 依赖图（修复后）
+- MozhiApp → link: llama.xcframework、WhisperBridge.framework、AVFoundation、Speech、CoreML、Accelerate；embed-only（不 link）: whisper.xcframework。
+- WhisperBridge → link: whisper.xcframework（embed:false，由 app 统一嵌入）。
+- Swift 模块图：MozhiApp 只载入 llama 与 WhisperBridge（伞头文件）两个 clang 模块；whisper clang 模块只被 WhisperShim.c 的 C 编译载入。两份 ggml.h 永不在同一导入会话出现。
+- 运行时：MozhiApp.app/Frameworks/ 下 llama.framework、whisper.framework、WhisperBridge.framework 并排；WhisperBridge 经 @rpath（@loader_path/..）解析 whisper。
+
+### 15.4 自检与风险
+- 自检：project.yml/codemagic.yaml YAML 解析通过；依赖图逐项核对（app 对 whisper 为 embed:true/link:false）；全工程 import 扫描：`import llama` ×2（LlamaEngine、VisionService）、`import WhisperBridge` ×1，`import whisper` 为零；`#include <whisper/whisper.h>` 仅 WhisperShim.c 一处；WhisperShim.c 与伞头文件以 stub whisper.h 做 gcc -fsyntax-only 通过；Swift 文件括号平衡。
+- 风险：云端无 Swift/Xcode 编译器，XcodeGen 的 `link: false` 与 `headerVisibility: public` 以 Codemagic 日志为准（均为 XcodeGen 长期支持的依赖/源文件字段）；混合语言 framework 中 Swift 对同 target C 伞头文件的可见性是 Xcode 标准行为，若日志报 WBWhisper* 未声明，按日志检查伞头文件是否进了 Public 头文件。真机验收点不变：无字幕视频点「听听在说什么」出转写（引擎名 whisper），且 app 冷启动不因 whisper 动态库缺失闪退。
+- 系统框架声明修复：project.yml 中 MozhiApp 的 AVFoundation/Speech/CoreML/Accelerate 由 `framework:` 本地路径形式改为 XcodeGen `sdk:` 形式（WhisperBridge 无系统框架声明，llama/whisper 本地 XCFramework 声明不变），消除 Codemagic 将其当仓库根目录文件拷贝的 No such file 报错。
+
+## 16. WhisperBridge.framework 缺 Info.plist 修复（0.2.6）
+
+Codemagic Archive 校验失败：`WhisperBridge.framework did not contain an Info.plist`——framework target 未声明 Info.plist，XcodeGen 不会凭空生成。修复：新建 `WhisperBridge/Info.plist`（标准 framework plist：CFBundlePackageType=FMWK、CFBundleIdentifier=com.mozhi.whisperbridge、CFBundleName=WhisperBridge、CFBundleShortVersionString=1.0、CFBundleVersion=1、MinimumOSVersion=17.0，另含 CFBundleExecutable/CFBundleDevelopmentRegion 变量键）；project.yml 的 WhisperBridge target 按 MozhiApp 既有写法双声明——settings 加 `INFOPLIST_FILE: WhisperBridge/Info.plist`，并加 `info: path: WhisperBridge/Info.plist` + properties（与文件内容一致，XcodeGen 生成/合并）。版本号升 0.2.6 (8)。自检：两份 project.yml YAML 解析通过、Info.plist plistlib 解析通过，两树 diff 只剩占位 memory-pack 一处。
+
+## 17. 云端 Mac 签名 workflow（Sign IPA (personal team)）
+
+背景：PC 侧 AltServer/Sideloadly/iPASide 登录均被 Apple GSA 拒绝（-23783：账号要求先在 macOS 13+ 的 Mac 登录；重试触发 503 限流）。Codemagic runner 是真 Mac（mac_mini_m1，macOS ≥13），新增第二个 workflow `ios-sign-personal-team`（手动启动，不挂 push 触发）：
+
+- 凭据只走 Codemagic 安全环境变量（UI 设置、勾选 Secure）：`APPLE_ID`、`APPLE_PASSWORD`、`DEVICE_UDID` 必填，`TWO_FACTOR_CODE`、`APPLE_TEAM_ID` 可选；仓库文件不含任何凭据值，脚本不打印变量值。
+- 签名工具 altsign-cli（github.com/xhzq233/altsign-cli，AltSign 的 CLI 封装）：workflow 内 `git clone` + `./build.sh`（需 openssl@3）；密码与 2FA 码经 stdin 喂入（`printf '%s\n%s\n'`，永不进 argv）。
+- 步骤序：查 env → 装 xcodegen/openssl → 构建 altsign-cli → **先认证**（`altsign-cli list --apple-id`，2FA 码时效短，认证放最前）→ 下载 XCFrameworks（与 unsigned workflow 共用 YAML anchor）→ xcodegen → archive unsigned → 打 unsigned IPA → 签名（`altsign-cli sign --udid --ipa --output`，自动建证书、注册 UDID、生成 personal team profile）→ 校验（codesign --verify + profile 的 TeamIdentifier/ExpirationDate）。
+- GSA 错误分类：auth/sign 日志 grep 分类输出 `GSA_CLASS`（-23783 / -23782 / 2FA / 503 / authenticated），日志作 artifact 回传判读。
+- 产物：`build/MozhiApp-signed.ipa` + `build-auth.log` + `build-sign.log`。免费 personal team profile 7 天过期，过期重跑 workflow 重签后覆盖安装（数据保留）。
+- 风险：2FA 码在构建启动后数分钟内过期——启动前现生成码并尽快触发；-23783 若在真 Mac 上仍报，说明账号被 Apple 侧标记，需先在真 Mac 的 Xcode/iCloud 登录一次或换账号；altsign-cli 为第三方工具，证书私钥只在当次构建机内存/临时目录、构建结束即销毁（每次重跑可能轮换证书，属其自动管理行为）；免费团队限 3 台设备/每设备 3 个 app，签名占用一个名额。
+- 自检：YAML 解析通过、10 步脚本 `bash -n` 全过、anchor 解析正确、凭据字面量扫描为空；真签名以 Codemagic 首次运行日志为准。
+
+## 18. Xcode GUI 登录步（2026-12-16 晚，iuL 选定两条免费路并行）
+
+背景：两个 Apple ID 在 Codemagic 真 Mac 上 altsign SRP 登录均被 GSA -23782 拒绝（要求先在 Mac 上登录过），anisette V3 本身 OK；PC 侧 iPASide 同账号 503。判断 Apple 要求账号至少在真 Mac GUI 登录过一次。`ios-sign-personal-team` 在 Build altsign-cli 后、Authenticate 前新增「Xcode GUI account login」步（最小版，iuL 要求 23:00 前交付）：
+
+- 注入方式：AppleScript 只经进程环境 `system attribute` 读 `APPLE_ID`/`APPLE_PASSWORD`/`TWO_FACTOR_CODE`，脚本文件与 argv 均不含凭据；Apple ID 与密码经剪贴板粘贴（粘贴后立即清空剪贴板），日志经 perl 按环境变量值脱敏（值不进 argv）。
+- 流程：预检（Accessibility `UI elements enabled` / Automation -1743 分类）→ 启动 Xcode 等窗口 60s → 关首启对话框（Agree/Install/Continue）→ Cmd+, 开 Settings → 点 Accounts → 点添加账号 → 选 Apple ID 行（如有）→ 填 Apple ID → 填密码 → 处理 2FA（有码填码、无码分类）/ Trust → 以账号出现在 Accounts 列表（Personal Team/邮箱静态文本）判成功。各阶段元素均轮询等待，找不到即分类 `element-not-found:<stage>` 并退出，不挂死。
+- 超时与截图：osascript 由 `perl alarm 180` 硬上限 180s（超时类 `timeout-180s`）；失败时只留一张截图 `build/gui-login/failure.png` 作 artifact（可能含 Apple ID 邮箱，密码为圆点；artifact 只在本 Codemagic 账号内）。
+- 登录后判定：重跑 `altsign-cli list`（stdin 喂密码/码，同 Authenticate 步），输出 `POST_GUI_GSA_CLASS`（authenticated / -23782 / -23783 / 2FA / 503 / other）；GUI 成功但首跑仍被拒时等 20s 重跑一次（标记传播延迟）。步退出码：altsign 过才 0；GUI 成功但 GSA 仍拒 → `gui-ok-but-gsa-still-blocked` 并打印 `XCODE_TEAM_IDS`（供后续 xcodebuild 自动签名路线）；GUI 失败 → `gui-failed (<GUI_CLASS>)`。后续 Authenticate 步保留（会话缓存下应秒过）。
+- GUI_CLASS 分类：gui-login-ok / accessibility-not-enabled / automation-not-authorized / gui-preflight-error / xcode-not-ready / element-not-found:<stage> / 2fa-required-no-code / signin-rejected / timeout-180s / gui-script-error / env-missing / script-missing-env-read。
+- 产物新增：build-gui-login.log、build-gui-auth.log、build/gui-login/failure.png、build/gui-login/gui-login.applescript。
+- 风险：CI 机 TCC 辅助功能/自动化权限未必放行（分类已覆盖，截图可判）；Xcode 登录 sheet 是 WebView，AX 元素名随版本漂移（元素找不到类已覆盖）；2FA 码单次使用，GUI 与 altsign 先后挑战时可能需新码重跑（iuL 账号无 2FA，此路暂眠）；GUI 成功不保证 altsign SRP 立即放行，已用重跑+20s 重试实测。
+- 自检：两树 codemagic.yaml YAML 解析通过、11 步脚本 bash -n 全过、步序断言（GUI 步紧跟 Build altsign-cli、紧邻 Authenticate 前）通过、AppleScript heredoc 提取后 tell/repeat/try 配平、含 system attribute 读凭据、无 echo 密码行、两树 diff 一致。AppleScript 无 macOS 环境无法编译，真跑以 Codemagic 日志与 failure.png 为准。
+
+## 19. -23782 根源与 client_info 补丁（2026-12-16 晚查清）
+
+背景：两个 Apple ID 在 Codemagic 真 Mac 上均被 GSA -23782 拒绝（「需要 macOS 10.13 或更高版本」），GUI 登录步亦确认云端无图形界面会话（System Events -1712 超时）。22:16 后台核查查清根源：Codemagic 机器为 macOS 27（Xcode 27.2），altsign-cli 在 macOS 27 上改走 anisette V3 服务（默认 mac-ani.jkcoxson.com）；该服务 `/v3/client_info` 返回的 client_info 自报 `Mac OS X;10.12.6;16G29`，低于 GSA 的 10.13 门槛，故 SRP 登录被 -23782 打回——与账号无关，换账号同样撞。SideStore (New) 服务返回同一字符串。AltStore Classic 2.3.4（2026-12-10）更新说明明示修了同一报错；SideStore 社区验证把 client_info 版本段改成 `26.6;25F84` 并重新 provisioning 可过。
+
+源码核对（xhzq233/altsign-cli main，remote_anisette.mm）：`fetchWithError:` 取 provider `v3/client_info` 存入 `info`，校验后用于 provisioning 请求头（`X-Mme-Client-Info`/`User-Agent`）、缓存身份比较与 `deviceDescription`（SRP 的 `X-MMe-Client-Info`）。无任何 env/常量可覆盖 client_info，`ALTSIGN_ANISETTE_SERVER` 只换 provider。
+
+修复（两树 codemagic.yaml 同步）：
+
+- Build altsign-cli 步在 clone 后用 perl 给 remote_anisette.mm 打补丁：在 client_info 校验通过后、缓存比较与 provisioning 之前，把 OS 版本段正则改写为 `Mac OS X;26.6;25F84`，使 provisioning 请求、缓存身份比较与 SRP 头全程一致，旧未补丁身份自动重新 provisioning。补丁带锚点断言与 `PATCH_CLASS` 分类行，锚点漂移时构建响亮失败而非静默带病运行。补丁脚本初版有 perl `q{}` 定界符被锚点内 `}` 提前闭合的语法 bug，已改 `q~` 定界并本地模拟验证（锚点命中、补丁注入位置正确、重复运行正确报 already patched）。
+- 步序改：Authenticate 提前到 GUI 步之前并写 `build/auth-class.txt`（authenticated / mac-block / 2fa / 503 / other）；mac-block 才放行 GUI 兜底步，其余失败在 Authenticate 步直接停（GUI 修不了 2FA/503）；GUI 步首行读 auth-class，已认证则跳过。
+- env 检查步新增 provider `/v3/client_info` 公开字符串回显（无凭据），判卷时可直接看 provider 当次自报版本。
+- Sign 步补 stdin 兜底（会话缓存失效重提示时喂密码/码，永不进 argv）与 -23782 分类。
+- 自检：两树 YAML 解析通过、全部脚本 bash -n 通过、perl 补丁模拟通过、两树 diff 一致。真跑以 Codemagic 日志为准：判读看 `PATCH_CLASS: client-info-patch-applied`、`[Anisette] client_info patched`、`GSA_CLASS: authenticated`、`SIGN_CLASS: signed` 与 Verify 步的 ExpirationDate。
+- 签成后装机走电脑 go-ios 不重签（第四十三轮卡：`ios.exe install --path=...`，覆盖装保数据）；免费 profile 7 天过期，每 6 天重跑本 workflow 重签覆盖装。
+
+## 20. GIF 功能（0.2.7，2026-12-17 iuL 要求「手机再加个 gif 功能」）
+
+- 新增 `MozhiApp/Services/GifMaker.swift`：三来源共用一个 ImageIO 编码器——多图拼（统一宽 480/720、偶数高）、单图缓推近（12–48 帧、推近 4–20%、裁剪窗偏上，UI 明示镜头动效不是人物真动）、视频抽帧（AVAssetImageGenerator 等距采样、避开首尾黑帧）。帧率 8/12/15；循环正放或往返不跳帧（去首尾反序拼接，循环点无跳变无重复帧）；成品落 Documents/GIFs/，先写 .part 临时文件、成功才改名，取消不留半成品（取消经 CancellationFlag 桥进 detached 编码器）；`animatedImage(at:)` 解码 GIF 帧供预览与聊天内播放。
+- 新增 `MozhiApp/Views/GifView.swift`：来源三选一、参数区（帧率/宽度/循环/帧数/推近幅度）、PhotosPicker 多选图与选视频（MovieFile Transferable 复制到临时文件）、进度+取消、成品预览与大小显示、超过 10MB 存相册前弹确认、存系统相册（addOnly 授权）、发到对话。
+- 三个入口按规格接齐：对话图长按「做成 GIF」（MessageRow contextMenu，预填该图）、画图页「把这张做成 GIF / 做 GIF」按钮、主界面顶栏 GIF 按钮。ChatStore 新增 `addGIF(path:)`；MessageRow 对 .gif 路径走动画解码。
+- project.yml：版本 0.2.7 (9)；新增 NSPhotoLibraryAddUsageDescription。两树（phone-app / phone-app-public）同步，公开树仍只含 v0 占位记忆包。
+- 云端自检（无 Swift 编译器，真编译以 Codemagic 为准）：往返序列/推近裁剪/视频采样/帧延迟/偶数高逻辑用 Python 镜像测试全过；新文件括号配平、project.yml YAML 解析通过、三入口与发对话接线断言通过。下一步：推公开仓后先跑无签名 workflow 验编译，绿了再跑签名 workflow 出 0.2.7，覆盖装保数据（聊天与模型不丢）。
