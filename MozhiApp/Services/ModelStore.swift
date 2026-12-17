@@ -46,6 +46,17 @@ final class ModelStore: ObservableObject {
             case .projector: return "投影器"
             }
         }
+
+        /// Quantization label with its speed trade-off (0.2.9
+        /// Q6 support): Q6 is the same model at higher
+        /// precision — a bit smarter, roughly 30% slower.
+        var quantLabel: String {
+            let upper = name.uppercased()
+            if upper.contains("Q6") { return "Q6 · 更聪明，慢约三成" }
+            if upper.contains("Q4") { return "Q4 · 快" }
+            if upper.contains("Q8") { return "Q8 · 最准，最慢" }
+            return ""
+        }
     }
 
     @Published private(set) var models: [ModelFile] = []

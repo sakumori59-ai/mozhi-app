@@ -85,6 +85,7 @@ enum PromptBuilder {
                            history: [ChatMessage],
                            newUserText: String,
                            anchorMode: AnchorMode = .standard,
+                           moodLine: String = "",
                            now: Date = Date()) -> PromptParts {
         var prefix = turn(role: "system", content: staticSystemText(pack: pack))
         for example in pack.examples {
@@ -93,6 +94,12 @@ enum PromptBuilder {
         }
 
         var tail = turn(role: "system", content: timeLine(now: now))
+        // Her live mood (0.2.9): tone steering only, no
+        // numbers. Lives in the tail so the cached prefix
+        // survives mood changes.
+        if !moodLine.isEmpty {
+            tail += turn(role: "system", content: moodLine)
+        }
         for message in trimmedHistory(history) {
             let role = message.role == .iuL ? "user" : "assistant"
             tail += turn(role: role, content: message.text)
@@ -150,7 +157,8 @@ enum PromptBuilder {
     /// comes immediately. The static part is just the condensed
     /// system turn, so the prefix cache makes repeats near-free.
     static func buildReactionParts(pack: MemoryPack,
-                                   context: ReactionContext) -> PromptParts {
+                                   context: ReactionContext,
+                                   moodLine: String = "") -> PromptParts {
         let prefix = turn(role: "system", content: reactionSystemText(pack: pack))
 
         var user = ""
@@ -173,7 +181,11 @@ enum PromptBuilder {
         }
         user += "陪他看着，说一句你的反应。"
 
-        var tail = turn(role: "user", content: user)
+        var tail = ""
+        if !moodLine.isEmpty {
+            tail += turn(role: "system", content: moodLine)
+        }
+        tail += turn(role: "user", content: user)
         // Pre-closed think: no thinking budget burned, spoken
         // text starts at the first generated token.
         tail += "<|im_start|>assistant\n<think>\n他刚才说的我听懂了。</think>\n"

@@ -1,21 +1,17 @@
 import Foundation
 import CryptoKit
 
-/// Loads the bundled memory-pack.json at launch and owns the sync
-/// stub: check the Drive sync folder for a newer pack, verify its
-/// checksum, hot-swap it into Application Support, and prefer the
-/// newer pack on the next launch. Offline always falls back to the
-/// last good pack (spec: 没网用上一版照常聊).
+/// Loads the bundled memory-pack.json at launch and owns
+/// pack installation: manual import and SyncService's
+/// verified hot-swap both land in Application Support, and
+/// the newer pack wins on the next launch. Offline always
+/// falls back to the last good pack (spec: 没网用上一版
+/// 照常聊).
 @MainActor
 final class MemoryPackStore: ObservableObject {
     @Published private(set) var pack: MemoryPack?
     @Published private(set) var statusLine: String = "记忆包未加载"
     @Published private(set) var isSyncing = false
-
-    /// Placeholder for the Drive sync folder's public download URL.
-    /// Set once iuL's Drive folder is shared; sync stays a stub
-    /// until then and reports so honestly.
-    var syncURL: URL?
 
     private var installedPackURL: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -124,36 +120,43 @@ final class MemoryPackStore: ObservableObject {
         }
     }
 
-    /// Sync stub. Real flow once syncURL is set:
-    /// download -> decode -> verify checksum -> require
-    /// packVersion > current -> write Application Support -> apply.
-    /// Journal candidates written on the phone upload in the same
-    /// round trip (see docs/memory-pack-spec.md).
-    func syncNow() async {
-        guard let syncURL else {
-            statusLine = "同步地址还没配，先用当前记忆包"
-            return
+    /// Outcome of a synced-pack install attempt (SyncService).
+    enum SyncInstallResult {
+        case updated(version: Int)
+        case alreadyLatest
+        case invalid
+    }
+
+    /// Verified hot-swap for a pack downloaded by SyncService:
+    /// decode -> checksum -> require packVersion > current ->
+    /// write Application Support -> apply. Any failure keeps
+    /// the current pack untouched.
+    func installSyncedData(_ data: Data) -> SyncInstallResult {
+        guard let decoded = try? JSONDecoder().decode(MemoryPack.self, from: data),
+              verifyChecksum(of: decoded, rawData: data) else {
+            return .invalid
         }
-        isSyncing = true
-        defer { isSyncing = false }
+        if let current = pack, decoded.packVersion <= current.packVersion {
+            return .alreadyLatest
+        }
         do {
-            let (data, _) = try await URLSession.shared.data(from: syncURL)
-            let decoded = try JSONDecoder().decode(MemoryPack.self, from: data)
-            guard verifyChecksum(of: decoded, rawData: data) else {
-                statusLine = "新记忆包校验没过，没换"
-                return
-            }
-            if let current = pack, decoded.packVersion <= current.packVersion {
-                statusLine = "已经是最新记忆包 v\(current.packVersion)"
-                return
-            }
             try FileManager.default.createDirectory(
                 at: installedPackURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
             try data.write(to: installedPackURL, options: .atomic)
-            apply(decoded, source: "刚同步")
         } catch {
-            statusLine = "同步没成（\(error.localizedDescription)），继续用当前记忆包"
+            return .invalid
         }
+        apply(decoded, source: "刚同步")
+        return .updated(version: decoded.packVersion)
+    }
+
+    /// Manual sync button: the real flow lives in SyncService
+    /// (GitHub private-repo pull + journal push, 0.2.9).
+    func syncNow() async {
+        isSyncing = true
+        defer { isSyncing = false }
+        await SyncService.shared.syncNow()
+        statusLine = SyncService.shared.statusLine
     }
 }

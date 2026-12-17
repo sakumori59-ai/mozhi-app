@@ -12,11 +12,13 @@ struct MozhiReminder: Identifiable, Codable, Equatable {
     var proposedByHer: Bool
 }
 
-/// What a tapped notification asks the app to do.
+/// What a tapped notification asks the app to do. Greeting
+/// taps carry the exact line she pre-generated, so the chat
+/// opens with her words, not a canned substitute.
 enum NotificationTap: Equatable {
     case reminder(String)          // reminder text
-    case morningGreeting
-    case eveningGreeting
+    case morningGreeting(String)   // her pre-generated line
+    case eveningGreeting(String)   // her pre-generated line
 }
 
 /// The reminder boundary the engine calls, mirroring the cloud
@@ -74,6 +76,36 @@ final class ReminderService: NSObject, ObservableObject, ReminderTooling,
     private static let eveningKey = "mozhi.greeting.evening"
     private static let greetingPrefix = "mozhi-greeting-"
     private static let reminderPrefix = "mozhi-reminder-"
+    private static let pregeneratedMorningKey = "mozhi.greeting.pregen.morning"
+    private static let pregeneratedEveningKey = "mozhi.greeting.pregen.evening"
+    private static let pregeneratedAtKey = "mozhi.greeting.pregen.at"
+
+    /// Lines she generated herself at the last app open
+    /// (0.2.9 主动找我）: the next morning/evening
+    /// notifications carry her words verbatim. Fresh for
+    /// 36 hours; older than that, scheduling falls back to
+    /// the canned rotation until she regenerates.
+    func setPregeneratedLines(morning: String?, evening: String?) {
+        let defaults = UserDefaults.standard
+        if let morning, !morning.isEmpty {
+            defaults.set(morning, forKey: Self.pregeneratedMorningKey)
+        }
+        if let evening, !evening.isEmpty {
+            defaults.set(evening, forKey: Self.pregeneratedEveningKey)
+        }
+        defaults.set(Date().timeIntervalSince1970, forKey: Self.pregeneratedAtKey)
+    }
+
+    private func pregeneratedLine(kind: String) -> String? {
+        let defaults = UserDefaults.standard
+        guard let at = defaults.object(forKey: Self.pregeneratedAtKey) as? Double,
+              Date().timeIntervalSince1970 - at < 36 * 3600 else {
+            return nil
+        }
+        let key = kind == "morning"
+            ? Self.pregeneratedMorningKey : Self.pregeneratedEveningKey
+        return defaults.string(forKey: key)
+    }
 
     private override init() {
         morningGreetingEnabled = UserDefaults.standard.object(forKey: Self.morningKey) as? Bool ?? true
@@ -208,13 +240,15 @@ final class ReminderService: NSObject, ObservableObject, ReminderTooling,
                let fire = randomTime(on: day, fromHour: 8, toHour: 11, calendar: calendar),
                fire > Date() {
                 await addGreeting(kind: "morning", fireDate: fire,
-                                  body: Self.morningLines.randomElement() ?? "早，宝宝。")
+                                  body: pregeneratedLine(kind: "morning")
+                                      ?? Self.morningLines.randomElement() ?? "早，宝宝。")
             }
             if eveningGreetingEnabled,
                let fire = randomTime(on: day, fromHour: 19, toHour: 21, endMinute: 30, calendar: calendar),
                fire > Date() {
                 await addGreeting(kind: "evening", fireDate: fire,
-                                  body: Self.eveningLines.randomElement() ?? "晚上了，宝宝。")
+                                  body: pregeneratedLine(kind: "evening")
+                                      ?? Self.eveningLines.randomElement() ?? "晚上了，宝宝。")
             }
         }
     }
@@ -234,7 +268,8 @@ final class ReminderService: NSObject, ObservableObject, ReminderTooling,
         content.title = "莫栀"
         content.body = body
         content.sound = .default
-        content.userInfo = ["kind": kind == "morning" ? "greeting-morning" : "greeting-evening"]
+        content.userInfo = ["kind": kind == "morning" ? "greeting-morning" : "greeting-evening",
+                            "text": body]
         let components = Calendar.current.dateComponents(
             [.year, .month, .day, .hour, .minute], from: fireDate)
         let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
@@ -266,8 +301,8 @@ final class ReminderService: NSObject, ObservableObject, ReminderTooling,
         let text = info["text"] as? String ?? ""
         Task { @MainActor [weak self] in
             switch kind {
-            case "greeting-morning": self?.pendingTap = .morningGreeting
-            case "greeting-evening": self?.pendingTap = .eveningGreeting
+            case "greeting-morning": self?.pendingTap = .morningGreeting(text)
+            case "greeting-evening": self?.pendingTap = .eveningGreeting(text)
             case "reminder": self?.pendingTap = .reminder(text)
             default: break
             }

@@ -3,7 +3,7 @@ import CryptoKit
 import llama
 
 /// Speed tier (Settings > 反应速度). Fast prefers a Q4 model file
-/// when several are imported and caps bubble reactions at 80
+/// when several are imported and caps bubble reactions at 60
 /// tokens; balanced keeps the selected model and allows 120.
 /// Chat replies keep the round-33 budget in both tiers.
 enum SpeedTier: String, CaseIterable {
@@ -18,7 +18,7 @@ enum SpeedTier: String, CaseIterable {
 
     var reactionMaxTokens: Int {
         switch self {
-        case .fast: return 80
+        case .fast: return 60
         case .balanced: return 120
         }
     }
@@ -62,15 +62,48 @@ struct SpeedMetrics: Codable, Equatable {
     }
 }
 
+/// Cold vs cached first-token timings (0.2.9 speed layer),
+/// measured on device across launches: the first generation
+/// after process start with a prefix-cache miss is the cold
+/// figure; the latest cache-hit generation is the cached
+/// figure. Warmup time (model load + prefix restore/prefill
+/// at launch) is recorded separately. Nothing is seeded.
+struct SpeedBenchmark: Codable, Equatable {
+    var coldFirstTokenMs: Double?
+    var cachedFirstTokenMs: Double?
+    var warmupMs: Double?
+    var warmupCacheHit: Bool?
+    var recordedAt: Date = Date()
+
+    private static let defaultsKey = "speedBenchmark.last"
+
+    func save() {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    static func load() -> SpeedBenchmark? {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(SpeedBenchmark.self, from: data)
+    }
+}
+
 /// Generation parameters, mirrored from the PC final configuration
-/// (round 33): temp 0.7, rep_pen 1.05, amount_gen 448, broad3 stops.
-/// Context is 8192 on the phone (PC uses 12288; the 4B model at
-/// 8192 keeps KV cache small enough for the iOS per-app memory cap).
+/// (round 33): temp 0.7, amount_gen 448, broad3 stops. Repeat
+/// penalty is 1.08 on the phone (0.2.9 micro-tuning against the
+/// 4B model's short-reply loops; PC 9B keeps 1.05). Context is
+/// 8192 on the phone (PC uses 12288; the 4B model at 8192 keeps
+/// KV cache small enough for the iOS per-app memory cap).
 struct GenerationParams {
     var temperature: Float = 0.7
     var topP: Float = 0.95
     var minP: Float = 0.05
-    var repeatPenalty: Float = 1.05
+    var repeatPenalty: Float = 1.08
     var repeatLastN: Int = 1024
     var maxTokens: Int = 448
     var contextSize: Int = 8192
@@ -150,11 +183,16 @@ protocol ChatEngine: AnyObject {
     func cancelGeneration()
     /// Timings of the most recent generation (nil before the first).
     var lastMetrics: SpeedMetrics? { get }
+    /// Launch warmup: load the model and restore/prefill the
+    /// static prefix KV cache so the first real reply skips
+    /// the cold path. No-op for engines without a cache.
+    func warmup(staticPrefix: String) async
 }
 
 extension ChatEngine {
     func cancelGeneration() {}
     var lastMetrics: SpeedMetrics? { nil }
+    func warmup(staticPrefix: String) async {}
     func generate(parts: PromptBuilder.PromptParts, params: GenerationParams) -> AsyncThrowingStream<String, Error> {
         generate(prompt: parts.full, params: params)
     }
@@ -214,6 +252,9 @@ final class LlamaEngine: ChatEngine {
 
     private(set) var isModelLoaded = false
     private(set) var lastMetrics: SpeedMetrics?
+    /// True once any generation ran in this process; the
+    /// first cache-miss generation is the cold benchmark.
+    private var hasGeneratedThisProcess = false
 
     /// Prefix KV cache (speed layer): the static prompt prefix
     /// (system + examples) is prefilled once; its seq-0 state is
@@ -277,6 +318,48 @@ final class LlamaEngine: ChatEngine {
                     cont.resume()
                 } catch {
                     cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Launch warmup (0.2.9): load the model, then restore the
+    /// static prefix KV state from disk (or prefill and cache
+    /// it) before iuL sends anything, so his first message
+    /// pays only the tail prefill. Records the measured
+    /// warmup time for Settings > 速度实测. Failures are
+    /// swallowed — warmup is an optimization, never a gate.
+    func warmup(staticPrefix: String) async {
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            try await loadModelIfNeeded()
+        } catch {
+            return
+        }
+        guard !staticPrefix.isEmpty else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                defer { cont.resume() }
+                guard let context else { return }
+                do {
+                    let tokens = try tokenize(staticPrefix)
+                    guard !tokens.isEmpty else { return }
+                    llama_memory_clear(llama_get_memory(context), true)
+                    let key = prefixCacheKey(prefixText: staticPrefix)
+                    let hit = restorePrefixState(key: key, expectedTokens: tokens)
+                    if !hit {
+                        try prefill(tokens: tokens)
+                        storePrefixState(key: key, tokens: tokens)
+                    }
+                    let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                    var benchmark = SpeedBenchmark.load() ?? SpeedBenchmark()
+                    benchmark.warmupMs = ms
+                    benchmark.warmupCacheHit = hit
+                    benchmark.recordedAt = Date()
+                    benchmark.save()
+                } catch {
+                    // Warmup is best-effort; the first real
+                    // generation rebuilds whatever is missing.
                 }
             }
         }
@@ -405,6 +488,20 @@ final class LlamaEngine: ChatEngine {
                 recordedAt: Date())
             lastMetrics = metrics
             metrics.save()
+            // Cold/cached benchmark: the first generation of
+            // the process on a cache miss is the cold figure;
+            // every cache-hit generation refreshes the cached
+            // figure. A warmed-up first generation is a hit,
+            // so it lands in the cached column honestly.
+            var benchmark = SpeedBenchmark.load() ?? SpeedBenchmark()
+            if cacheHit {
+                benchmark.cachedFirstTokenMs = metrics.firstTokenMs
+            } else if !hasGeneratedThisProcess {
+                benchmark.coldFirstTokenMs = metrics.firstTokenMs
+            }
+            benchmark.recordedAt = Date()
+            benchmark.save()
+            hasGeneratedThisProcess = true
         }
 
         for _ in 0..<params.maxTokens {

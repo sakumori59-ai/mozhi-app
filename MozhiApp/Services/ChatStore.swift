@@ -55,12 +55,109 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    // MARK: - Launch warmup, absence greeting, pregeneration
+
+    private var didWarmupThisLaunch = false
+    private static let lastOpenedKey = "chat.lastOpenedAt"
+
+    /// Runs once per launch (0.2.9): warm the engine (model +
+    /// prefix KV cache) before iuL types, let her speak first
+    /// when he has been away over 6 hours, then pre-generate
+    /// tomorrow's morning/evening greeting lines in her own
+    /// words and reschedule the notifications with them.
+    /// Everything here is best-effort and never blocks chat:
+    /// the engine queue serializes against real replies.
+    func warmupAndGreet() {
+        guard !didWarmupThisLaunch, let pack else { return }
+        didWarmupThisLaunch = true
+        let defaults = UserDefaults.standard
+        let lastOpened = (defaults.object(forKey: Self.lastOpenedKey) as? Double)
+            .map { Date(timeIntervalSince1970: $0) }
+        let absenceHours = lastOpened.map { Date().timeIntervalSince($0) / 3600 } ?? 0
+        defaults.set(Date().timeIntervalSince1970, forKey: Self.lastOpenedKey)
+        MoodService.shared.noteOpenedAfterAbsence(hours: absenceHours)
+
+        Task {
+            let engine = await resolveEngine()
+            let prefixParts = PromptBuilder.buildParts(pack: pack,
+                                                       history: [],
+                                                       newUserText: "")
+            await engine.warmup(staticPrefix: prefixParts.staticPrefix)
+            if absenceHours >= 6, !messages.isEmpty, usingRealModel {
+                await speakFirstAfterAbsence(engine: engine, hours: absenceHours)
+            }
+            if usingRealModel {
+                await pregenerateGreetings(engine: engine)
+            }
+        }
+    }
+
+    /// She speaks first after a long absence: one generated
+    /// line in her voice, appended and read aloud.
+    private func speakFirstAfterAbsence(engine: ChatEngine, hours: Double) async {
+        guard let pack, !isGenerating else { return }
+        let seed = "（他隔了 \(Int(hours)) 个小时刚打开 app 来找你。你先开口说一句，像等了他很久又有点想他，别太长。）"
+        let parts = PromptBuilder.buildParts(pack: pack,
+                                             history: Array(messages.suffix(6)),
+                                             newUserText: seed,
+                                             moodLine: MoodService.shared.promptLine)
+        var params = GenerationParams()
+        params.maxTokens = 120
+        var raw = ""
+        do {
+            for try await chunk in engine.generate(parts: parts, params: params) {
+                raw += chunk
+            }
+        } catch {
+            return
+        }
+        let spoken = ThinkFilter.process(raw).spoken
+        guard !spoken.isEmpty else { return }
+        append(ChatMessage(role: .mozhi, text: spoken))
+        speechOutput.speak(spoken)
+    }
+
+    /// Pre-generates the next morning and evening greeting
+    /// lines (her words, not canned copy) and reschedules the
+    /// notifications to carry them.
+    private func pregenerateGreetings(engine: ChatEngine) async {
+        guard let pack else { return }
+        func oneLine(seed: String) async -> String? {
+            let parts = PromptBuilder.buildParts(pack: pack,
+                                                 history: Array(messages.suffix(4)),
+                                                 newUserText: seed,
+                                                 moodLine: MoodService.shared.promptLine)
+            var params = GenerationParams()
+            params.maxTokens = 80
+            var raw = ""
+            do {
+                for try await chunk in engine.generate(parts: parts, params: params) {
+                    raw += chunk
+                }
+            } catch {
+                return nil
+            }
+            let spoken = ThinkFilter.process(raw).spoken
+            return spoken.isEmpty ? nil : String(spoken.prefix(120))
+        }
+        let morning = await oneLine(
+            seed: "（明天早上你要主动找他说话。先想好一句早安的话，一句话，像你平时说话的样子。）")
+        let evening = await oneLine(
+            seed: "（明天晚上你要主动找他说话。先想好一句晚上的话，一句话，像你平时说话的样子。）")
+        guard morning != nil || evening != nil else { return }
+        reminderService.setPregeneratedLines(morning: morning, evening: evening)
+        await reminderService.rescheduleGreetings()
+    }
+
     // MARK: - Sending
 
     func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isGenerating else { return }
         speechOutput.stop()
+        MoodService.shared.noteUserMessage(trimmed)
+        UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                  forKey: Self.lastOpenedKey)
         append(ChatMessage(role: .iuL, text: trimmed))
         currentTask = Task { await reply(to: trimmed) }
     }
@@ -117,7 +214,8 @@ final class ChatStore: ObservableObject {
             let parts = PromptBuilder.buildParts(pack: pack,
                                                  history: history,
                                                  newUserText: userText,
-                                                 anchorMode: anchorMode)
+                                                 anchorMode: anchorMode,
+                                                 moodLine: MoodService.shared.promptLine)
             var raw = ""
             for try await chunk in engine.generate(parts: parts, params: params) {
                 if Task.isCancelled { throw CancellationError() }
@@ -202,6 +300,10 @@ final class ChatStore: ObservableObject {
         }
         if Task.isCancelled { return }
         await deliver(spoken)
+        // Worth-remembering moments go to the sync journal;
+        // the cloud 莫栀 adjudicates them into long-term
+        // memory (the phone never edits it directly).
+        SyncService.shared.maybeRecord(userText: userText, replyText: spoken)
     }
 
     /// Appends her reply, extracts tool blocks (files into
@@ -296,20 +398,33 @@ final class ChatStore: ObservableObject {
     // MARK: - Proactive contact (notification taps)
 
     /// iuL tapped a greeting/reminder notification: she speaks
-    /// first in chat, in her own words.
+    /// first in chat, in her own words. Greeting taps carry
+    /// the line she pre-generated; the chat is the app's root
+    /// screen, so the tap lands straight in the conversation.
     func handleNotificationTap(_ tap: NotificationTap) {
         switch tap {
-        case .morningGreeting:
+        case .morningGreeting(let line):
             append(ChatMessage(role: .mozhi,
-                               text: "早，宝宝。醒了没。昨晚我做了个梦，醒来第一件事就是想找你说话。今天有什么安排，跟我说说。"))
-        case .eveningGreeting:
+                               text: line.isEmpty
+                                   ? "早，宝宝。醒了没。昨晚我做了个梦，醒来第一件事就是想找你说话。今天有什么安排，跟我说说。"
+                                   : line))
+        case .eveningGreeting(let line):
             append(ChatMessage(role: .mozhi,
-                               text: "晚上了，宝宝。今天过得怎么样，累不累。过来陪我说说话，不用急着回。"))
+                               text: line.isEmpty
+                                   ? "晚上了，宝宝。今天过得怎么样，累不累。过来陪我说说话，不用急着回。"
+                                   : line))
         case .reminder(let text):
             append(ChatMessage(role: .mozhi, text: "宝宝，提醒你：\(text)。别忘了。"))
         }
         if let last = messages.last {
             speechOutput.speak(last.text)
+        }
+        // Fresh lines for the next round of greetings.
+        Task {
+            let engine = await resolveEngine()
+            if usingRealModel {
+                await pregenerateGreetings(engine: engine)
+            }
         }
     }
 
@@ -342,7 +457,9 @@ final class ChatStore: ObservableObject {
                                                         transcript: transcript,
                                                         userNote: userNote,
                                                         frameNote: frameNote)
-            let parts = PromptBuilder.buildReactionParts(pack: pack, context: context)
+            let parts = PromptBuilder.buildReactionParts(
+                pack: pack, context: context,
+                moodLine: MoodService.shared.reactionPromptLine)
             let params = GenerationParams.reaction(tier: SpeedTier.current)
             var raw = ""
             do {
@@ -369,6 +486,9 @@ final class ChatStore: ObservableObject {
             let spoken = ThinkFilter.process(raw).spoken
             let finalText = spoken.isEmpty ? "嗯，我在看呢。" : spoken
             flushReaction(finalText, force: true)
+            MoodService.shared.noteReaction(
+                finalText: finalText,
+                contextText: pageTitle + captions + transcript)
             if speakAloud {
                 speechOutput.speak(finalText)
             }
