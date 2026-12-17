@@ -445,10 +445,24 @@ enum PromptBuilder {
     /// ~3.5k tokens) and the 448-token reply budget. Token estimate
     /// is conservative: CJK char = 1 token, other chars = 0.3.
     /// Cards and examples are never trimmed (plan §4).
-    static func trimmedHistory(_ history: [ChatMessage], budget: Double = 3800) -> [ChatMessage] {
+    /// History window cap (0.3.4): the dynamic tail is
+    /// prefilled on every turn, so unbounded history made
+    /// first-token latency grow with the conversation
+    /// (2026-12-17 measured: 7066 prompt tokens, 11.2 s
+    /// tail prefill). Keep at most the last 12 rounds
+    /// (24 messages) and ~800 estimated tokens of history;
+    /// with the core card, journal line and this turn the
+    /// whole tail stays under ~1500 tokens. Older context
+    /// is carried by the memory pack and the local journal,
+    /// not by replaying the transcript. The static prefix
+    /// is untouched, so the KV cache keeps hitting.
+    static func trimmedHistory(_ history: [ChatMessage],
+                               budget: Double = 800,
+                               maxMessages: Int = 24) -> [ChatMessage] {
         var kept: [ChatMessage] = []
         var used: Double = 0
         for message in history.reversed() where message.role != .system {
+            if kept.count >= maxMessages { break }
             let cost = estimatedTokens(message.text) + 8
             if used + cost > budget, !kept.isEmpty { break }
             kept.append(message)

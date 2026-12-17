@@ -362,7 +362,6 @@ final class LlamaEngine: ChatEngine {
     /// warmup time for Settings > 速度实测. Failures are
     /// swallowed — warmup is an optimization, never a gate.
     func warmup(staticPrefix: String) async {
-        let start = DispatchTime.now().uptimeNanoseconds
         do {
             try await loadModelIfNeeded()
         } catch {
@@ -373,6 +372,19 @@ final class LlamaEngine: ChatEngine {
             queue.async { [self] in
                 defer { cont.resume() }
                 guard let context else { return }
+                // 0.3.4: if a real generation already ran
+                // this process, it built/restored the
+                // prefix cache itself — warmup has nothing
+                // left to do. The timer starts here, inside
+                // the queue, so queue wait behind iuL's own
+                // messages is never billed as warmup time
+                // (the 268 s figure on 2026-12-17 was
+                // mostly queue wait plus first-load cost,
+                // not prefix work). Warmup does exactly:
+                // restore the state file when it validates,
+                // otherwise one prefix prefill + store.
+                guard !hasGeneratedThisProcess else { return }
+                let start = DispatchTime.now().uptimeNanoseconds
                 do {
                     let tokens = try tokenize(staticPrefix)
                     guard !tokens.isEmpty else { return }
