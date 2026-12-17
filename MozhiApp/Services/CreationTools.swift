@@ -1,16 +1,18 @@
 import Foundation
 
 /// A file she created (note, checklist, article, code snippet),
-/// stored under Documents/MozhiFiles/.
+/// stored under Documents/MozhiFiles/; chat exports (0.4.1)
+/// live under Documents/Exports/.
 struct CreatedFile: Identifiable, Equatable {
-    var id: String { name }
+    var id: String { relativePath }
     let name: String
     let url: URL
     let sizeBytes: Int64
     let modifiedAt: Date
 
-    /// Path form stored on ChatMessage.filePath.
-    var relativePath: String { "MozhiFiles/\(name)" }
+    /// Path form stored on ChatMessage.filePath
+    /// ("MozhiFiles/…" or "Exports/…").
+    let relativePath: String
 
     var isChecklist: Bool { name.lowercased().hasSuffix(".md") }
 }
@@ -67,19 +69,49 @@ final class CreationTools: ObservableObject, CreationTooling {
             .appendingPathComponent("MozhiFiles", isDirectory: true)
     }
 
+    /// Chat exports (0.4.1): Documents/Exports/.
+    var exportsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Exports", isDirectory: true)
+    }
+
     func refresh() {
+        files = scan(directory: filesDirectory, prefix: "MozhiFiles")
+            .sorted { $0.modifiedAt > $1.modifiedAt }
+    }
+
+    private func scan(directory: URL, prefix: String) -> [CreatedFile] {
         let fm = FileManager.default
         let contents = (try? fm.contentsOfDirectory(
-            at: filesDirectory,
+            at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles])) ?? []
-        files = contents.map { url in
+        return contents.map { url in
             let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             return CreatedFile(name: url.lastPathComponent,
                                url: url,
                                sizeBytes: Int64(values?.fileSize ?? 0),
-                               modifiedAt: values?.contentModificationDate ?? Date())
-        }.sorted { $0.modifiedAt > $1.modifiedAt }
+                               modifiedAt: values?.contentModificationDate ?? Date(),
+                               relativePath: "\(prefix)/\(url.lastPathComponent)")
+        }
+    }
+
+    /// Resolves a ChatMessage.filePath to a file on disk,
+    /// including Exports/ files that are not in the
+    /// MozhiFiles listing (0.4.1).
+    func file(forRelativePath path: String) -> CreatedFile? {
+        if let known = files.first(where: { $0.relativePath == path }) {
+            return known
+        }
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return CreatedFile(name: url.lastPathComponent,
+                           url: url,
+                           sizeBytes: Int64(values?.fileSize ?? 0),
+                           modifiedAt: values?.contentModificationDate ?? Date(),
+                           relativePath: path)
     }
 
     // MARK: - Tool interface
@@ -91,10 +123,15 @@ final class CreationTools: ObservableObject, CreationTooling {
 
     func readFile(name: String) throws -> String {
         let url = try url(for: name)
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        if FileManager.default.fileExists(atPath: url.path) {
+            return try String(contentsOf: url, encoding: .utf8)
+        }
+        // Exports live outside MozhiFiles (0.4.1).
+        let exportURL = exportsDirectory.appendingPathComponent(Self.sanitizedName(name))
+        guard FileManager.default.fileExists(atPath: exportURL.path) else {
             throw CreationError.notFound(name)
         }
-        return try String(contentsOf: url, encoding: .utf8)
+        return try String(contentsOf: exportURL, encoding: .utf8)
     }
 
     func requestCreate(name: String, content: String) async -> CreatedFile? {
@@ -156,9 +193,20 @@ final class CreationTools: ObservableObject, CreationTooling {
         refresh()
     }
 
+    /// Direct write to a known URL (preview edits save back
+    /// to the file's own location, Exports included).
+    func writeDirect(to url: URL, content: String) throws {
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            throw CreationError.ioFailed(error.localizedDescription)
+        }
+        refresh()
+    }
+
     /// Toggles a "- [ ]" / "- [x]" line and writes the file back.
     func toggleChecklistItem(file: CreatedFile, lineIndex: Int) {
-        guard let text = try? readFile(name: file.name) else { return }
+        guard let text = try? String(contentsOf: file.url, encoding: .utf8) else { return }
         var lines = text.components(separatedBy: "\n")
         guard lines.indices.contains(lineIndex) else { return }
         let line = lines[lineIndex]
@@ -171,7 +219,7 @@ final class CreationTools: ObservableObject, CreationTooling {
         } else {
             return
         }
-        _ = try? writeDirect(name: file.name, content: lines.joined(separator: "\n"))
+        _ = try? writeDirect(to: file.url, content: lines.joined(separator: "\n"))
     }
 
     // MARK: - Helpers
@@ -191,6 +239,89 @@ final class CreationTools: ObservableObject, CreationTooling {
         if clean.isEmpty { clean = "未命名笔记" }
         if !clean.contains(".") { clean += ".md" }
         return clean
+    }
+
+    // MARK: - Chat export (0.4.1, deterministic)
+
+    /// He asked for the conversation itself as a file
+    /// ("把对话打包发我"). Routed before generation:
+    /// the export is built from the real local history
+    /// by code, never written by the model — the 23:16
+    /// test had her generate a long invented transcript
+    /// (examples and cloud dialogue mixed in) that then
+    /// truncated away.
+    static func isChatExportIntent(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recordWords = ["对话", "聊天记录", "聊天", "记录"]
+        let actionWords = ["打包", "导出", "发我", "发给我", "发过来",
+                           "发一份", "保存", "存成文件", "做成文件",
+                           "整理成文件"]
+        guard recordWords.contains(where: { t.contains($0) }) else { return false }
+        return actionWords.contains(where: { t.contains($0) })
+    }
+
+    /// The export body: every real message verbatim with
+    /// timestamps. System notices are local UI text, not
+    /// conversation, and stay out. Media messages keep
+    /// their text plus a bracketed path line.
+    static func chatExportMarkdown(messages: [ChatMessage], exportedAt: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let visible = messages.filter { $0.role != .system }
+        var lines = ["# 莫栀和 iuL 的对话记录", "",
+                     "导出时间：\(formatter.string(from: exportedAt))，共 \(visible.count) 条。", ""]
+        for message in visible {
+            let who = message.role == .iuL ? "iuL" : "莫栀"
+            lines.append("**\(who)**（\(formatter.string(from: message.createdAt))）")
+            lines.append("")
+            lines.append(message.text)
+            if let path = message.imagePath {
+                lines.append("")
+                lines.append("[图片：\(path)]")
+            }
+            if let path = message.filePath {
+                lines.append("")
+                lines.append("[文件：\(path)]")
+            }
+            if let path = message.audioPath {
+                lines.append("")
+                lines.append("[语音：\(path)]")
+            }
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Writes the export under Documents/Exports/ as
+    /// chat-YYYYMMDD-HHmm.md. His explicit request is
+    /// the approval, so this writes directly (no
+    /// confirmation sheet) and lands as a file card.
+    func writeExport(content: String, now: Date = Date()) throws -> CreatedFile {
+        let fm = FileManager.default
+        try fm.createDirectory(at: exportsDirectory, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        let base = "chat-\(formatter.string(from: now))"
+        var name = "\(base).md"
+        var suffix = 2
+        while fm.fileExists(atPath: exportsDirectory.appendingPathComponent(name).path) {
+            name = "\(base)-\(suffix).md"
+            suffix += 1
+        }
+        let url = exportsDirectory.appendingPathComponent(name)
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            throw CreationError.ioFailed(error.localizedDescription)
+        }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return CreatedFile(name: name,
+                           url: url,
+                           sizeBytes: Int64(values?.fileSize ?? 0),
+                           modifiedAt: values?.contentModificationDate ?? now,
+                           relativePath: "Exports/\(name)")
     }
 
     /// Extracts ```file:名称.md fenced blocks from her reply.

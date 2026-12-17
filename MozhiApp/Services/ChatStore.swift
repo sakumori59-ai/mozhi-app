@@ -159,7 +159,35 @@ final class ChatStore: ObservableObject {
         UserDefaults.standard.set(Date().timeIntervalSince1970,
                                   forKey: Self.lastOpenedKey)
         append(ChatMessage(role: .iuL, text: trimmed))
+        // Chat export (0.4.1) is deterministic: code
+        // builds the file from the real history and the
+        // model never writes the transcript. The 23:16
+        // test routed this through generation and got
+        // an invented, truncated transcript instead.
+        if CreationTools.isChatExportIntent(trimmed) {
+            currentTask = Task { await exportChat() }
+            return
+        }
         currentTask = Task { await reply(to: trimmed) }
+    }
+
+    /// Builds chat-YYYYMMDD-HHmm.md from the real local
+    /// history (his request message included) and sends
+    /// it as a file card. No model call, no rewrite.
+    private func exportChat() async {
+        isGenerating = true
+        defer { isGenerating = false }
+        let markdown = CreationTools.chatExportMarkdown(messages: messages,
+                                                        exportedAt: Date())
+        do {
+            let file = try creationTools.writeExport(content: markdown)
+            append(ChatMessage(role: .mozhi, text: "打包好了。",
+                               filePath: file.relativePath))
+            speechOutput.speak("打包好了。")
+        } catch {
+            append(ChatMessage(role: .system,
+                               text: "对话打包没写成：\(error.localizedDescription)"))
+        }
     }
 
     func stopGenerating() {
@@ -294,7 +322,8 @@ final class ChatStore: ObservableObject {
         }
 
         func generateOnce(anchorMode: PromptBuilder.AnchorMode,
-                          params: GenerationParams) async throws -> ThinkFilter.Result {
+                          params: GenerationParams) async throws
+            -> (result: ThinkFilter.Result, truncated: Bool) {
             let parts = PromptBuilder.buildParts(pack: pack,
                                                  history: history,
                                                  newUserText: userText,
@@ -321,21 +350,51 @@ final class ChatStore: ObservableObject {
                                                     history: history)
             }
             var raw = lead
-            for try await chunk in engine.generate(parts: parts, params: params) {
-                if Task.isCancelled { throw CancellationError() }
-                raw += chunk
-                if !bufferStream {
-                    let partial = Self.partialSpoken(from: raw)
-                    flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial)
+            var streamError: Error?
+            do {
+                for try await chunk in engine.generate(parts: parts, params: params) {
+                    if Task.isCancelled { throw CancellationError() }
+                    raw += chunk
+                    if !bufferStream {
+                        let partial = Self.partialSpoken(from: raw)
+                        flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial)
+                    }
                 }
+            } catch {
+                streamError = error
             }
             lastMetrics = engine.lastMetrics
-            return ThinkFilter.process(raw,
-                                       userText: userText,
-                                       previousSpoken: previousSpoken)
+            // Partial preservation (0.4.1): a stream error
+            // or a budget exit keeps whatever speakable
+            // text already formed, marked truncated so
+            // the message lands as 未说完 with a 接着说
+            // continuation — the 23:16 long generation
+            // vanished whole at truncation. Only an
+            // error with nothing generated rethrows.
+            if let streamError {
+                let generatedAnything = raw.count > lead.count
+                if generatedAnything {
+                    let partial = ThinkFilter.partialProcess(raw,
+                                                             userText: userText)
+                    if !partial.spoken.isEmpty {
+                        return (partial, true)
+                    }
+                }
+                throw streamError
+            }
+            if engine.lastMetrics?.truncated == true {
+                return (ThinkFilter.partialProcess(raw, userText: userText), true)
+            }
+            return (ThinkFilter.process(raw,
+                                        userText: userText,
+                                        previousSpoken: previousSpoken), false)
         }
 
         var spoken = ""
+        // True when the adopted reply came from a
+        // generation that stopped mid-reply (0.4.1):
+        // the message lands as 未说完 with 接着说.
+        var adoptedTruncated = false
         do {
             // Short turns start with the strong prefill:
             // think pre-closed, catching/contentful lead
@@ -347,7 +406,7 @@ final class ChatStore: ObservableObject {
             // think carries the direction, generation
             // starts at the first visible token, and
             // streaming shows it immediately.
-            var result = isShortTurn
+            var (result, resultTruncated) = isShortTurn
                 ? try await generateOnce(anchorMode: strongMode(offset: turnOffset),
                                          params: strongFirstParams())
                 : try await generateOnce(anchorMode: .standard,
@@ -355,15 +414,15 @@ final class ChatStore: ObservableObject {
             // Generic failures (leak / empty): one retry
             // with the strong anchor, then the fallback —
             // never a second paid generation (0.3.1).
-            if result.failure == .generic {
+            if result.failure == .generic, !Task.isCancelled {
                 guardRetried = true
-                result = try await generateOnce(
+                (result, resultTruncated) = try await generateOnce(
                     anchorMode: isShortTurn ? strongMode(offset: turnOffset + 1)
                                             : .genericRetry(2),
                     params: isShortTurn ? strongRetryParams()
                                         : GenerationParams().escalated(level: 1))
             }
-            if result.failure == .shortInput {
+            if result.failure == .shortInput, !Task.isCancelled {
                 guardRetried = true
                 // One retry with the next rotated lead,
                 // then the deterministic fallback over the
@@ -371,11 +430,12 @@ final class ChatStore: ObservableObject {
                 // catching prefix; short-reply: contentful
                 // lead + concrete follow-up).
                 var fallbackSource = result.spoken
-                let retried = try await generateOnce(
+                let (retried, retriedTruncated) = try await generateOnce(
                     anchorMode: strongMode(offset: turnOffset + 1),
                     params: strongRetryParams())
                 if retried.failure == .none {
                     spoken = retried.spoken
+                    adoptedTruncated = retriedTruncated
                 } else {
                     if !retried.spoken.isEmpty { fallbackSource = retried.spoken }
                     spoken = deterministicFallback(spoken: fallbackSource,
@@ -383,11 +443,20 @@ final class ChatStore: ObservableObject {
                 }
             } else if result.failure == .none {
                 spoken = result.spoken
+                adoptedTruncated = resultTruncated
+            } else if Task.isCancelled, !result.spoken.isEmpty {
+                // Stopped with a partial that missed the
+                // anchor check: keep the partial body
+                // under the deterministic catching lead.
+                spoken = deterministicFallback(spoken: result.spoken,
+                                               offset: turnOffset + 2)
+                adoptedTruncated = true
             }
-            if spoken.isEmpty {
+            if spoken.isEmpty, !Task.isCancelled {
                 spoken = isShortTurn
                     ? deterministicFallback(spoken: "", offset: turnOffset + 2)
                     : ThinkFilter.fallback
+                adoptedTruncated = false
             }
             // Cross-turn dedupe (proxy v2.7), after the
             // short-turn checks: same 12-char opening as
@@ -398,11 +467,12 @@ final class ChatStore: ObservableObject {
             // Short turns retry through the strong prefill
             // with the next rotated lead, so the retry
             // opens differently by construction.
-            if ThinkFilter.dedupeFails(spoken: spoken,
+            if !Task.isCancelled,
+               ThinkFilter.dedupeFails(spoken: spoken,
                                        previousSpoken: previousSpoken,
                                        userText: userText) {
                 guardRetried = true
-                let retried = try await generateOnce(
+                let (retried, retriedTruncated) = try await generateOnce(
                     anchorMode: isShortTurn ? strongMode(offset: turnOffset + 1)
                                             : .dedupe,
                     params: isShortTurn ? strongRetryParams()
@@ -412,6 +482,7 @@ final class ChatStore: ObservableObject {
                                             previousSpoken: previousSpoken,
                                             userText: userText) {
                     spoken = retried.spoken
+                    adoptedTruncated = retriedTruncated
                 }
             }
             // Point check (0.4.0): a non-short reply that
@@ -421,14 +492,14 @@ final class ChatStore: ObservableObject {
             // guard and catches the point. Short turns
             // skip it — the strong prefill and the
             // anchor/thin guards already cover them.
-            if let checklist, !isShortTurn,
+            if let checklist, !isShortTurn, !Task.isCancelled,
                ThinkFilter.pointCheckFails(
                    spoken: spoken,
                    keywords: PromptBuilder.pointKeywords(checklist,
                                                          userText: userText),
                    point: checklist.point) {
                 guardRetried = true
-                let retried = try await generateOnce(
+                let (retried, retriedTruncated) = try await generateOnce(
                     anchorMode: .genericRetry(1),
                     params: GenerationParams().escalated(level: 1))
                 if retried.failure == .none,
@@ -441,6 +512,32 @@ final class ChatStore: ObservableObject {
                                             previousSpoken: previousSpoken,
                                             userText: userText) {
                     spoken = retried.spoken
+                    adoptedTruncated = retriedTruncated
+                }
+            }
+            // Fabricated-dialogue guard (0.4.1): quoted
+            // dialogue the real history does not contain
+            // is an invented transcript (examples or
+            // cloud dialogue recited as if real). One
+            // retry; still fabricated, she says plainly
+            // there is no such record instead.
+            let historyTexts = history.map(\.text) + [userText]
+            if !Task.isCancelled,
+               ThinkFilter.fabricatedDialogueFails(spoken: spoken,
+                                                   historyTexts: historyTexts) {
+                guardRetried = true
+                let (retried, retriedTruncated) = try await generateOnce(
+                    anchorMode: .genericRetry(1),
+                    params: GenerationParams().escalated(level: 1))
+                if retried.failure == .none,
+                   !ThinkFilter.fabricatedDialogueFails(
+                       spoken: retried.spoken,
+                       historyTexts: historyTexts) {
+                    spoken = retried.spoken
+                    adoptedTruncated = retriedTruncated
+                } else {
+                    spoken = "我这儿没有那段的真实记录，不能编给你。刚才的对话我可以直接打包成文件发你，你说一声就行。"
+                    adoptedTruncated = false
                 }
             }
         } catch {
@@ -448,8 +545,16 @@ final class ChatStore: ObservableObject {
             append(ChatMessage(role: .system, text: error.localizedDescription))
             return
         }
-        if Task.isCancelled { return }
-        await deliver(spoken, userText: userText)
+        // Stopped mid-reply (0.4.1): whatever partial
+        // text formed is delivered as 未说完 instead of
+        // vanishing with the stream.
+        if Task.isCancelled {
+            if !spoken.isEmpty {
+                await deliver(spoken, userText: userText, unfinished: true)
+            }
+            return
+        }
+        await deliver(spoken, userText: userText, unfinished: adoptedTruncated)
         // Worth-remembering moments go to the sync journal;
         // the cloud 莫栀 adjudicates them into long-term
         // memory (the phone never edits it directly).
@@ -469,7 +574,8 @@ final class ChatStore: ObservableObject {
     /// confirmed creations, reminders into confirmed schedules,
     /// searches into cited results, songs into playback), then
     /// speaks the text part.
-    private func deliver(_ text: String, userText: String = "") async {
+    private func deliver(_ text: String, userText: String = "",
+                         unfinished: Bool = false) async {
         let (afterFiles, fileBlocks) = CreationTools.extractFileBlocks(from: text)
         let (afterReminders, reminderBlocks) =
             ReminderService.extractReminderBlocks(from: afterFiles)
@@ -482,7 +588,8 @@ final class ChatStore: ObservableObject {
         let hasTools = !fileBlocks.isEmpty || !reminderBlocks.isEmpty
             || !searchQueries.isEmpty || !songTitles.isEmpty || !coverTitles.isEmpty
         let spokenText = cleaned.isEmpty && hasTools ? "好，看下面。" : cleaned
-        append(ChatMessage(role: .mozhi, text: spokenText))
+        append(ChatMessage(role: .mozhi, text: spokenText,
+                           unfinished: unfinished ? true : nil))
         speechOutput.speak(spokenText)
 
         for block in fileBlocks {
@@ -545,6 +652,108 @@ final class ChatStore: ObservableObject {
                                    text: "还没有能唱的歌。歌在电脑上生成好同步过来，我就能唱了。"))
             }
         }
+    }
+
+    // MARK: - Continue an unfinished reply (0.4.1)
+
+    /// "接着说" on a 未说完 message: generation resumes
+    /// anchored on the partial's tail and the
+    /// continuation is appended to the same message.
+    /// If it truncates again the message stays 未说完.
+    func continueUnfinished(messageID: UUID) {
+        guard !isGenerating,
+              messages.contains(where: { $0.id == messageID && $0.isUnfinished })
+        else { return }
+        speechOutput.stop()
+        currentTask = Task { await continueReply(messageID: messageID) }
+    }
+
+    private func continueReply(messageID: UUID) async {
+        guard let pack,
+              let index = messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        isGenerating = true
+        streamingText = ""
+        lastStreamFlush = .distantPast
+        defer {
+            isGenerating = false
+            streamingText = ""
+        }
+        let engine = await resolveEngine()
+        let original = messages[index].text
+        let tail = String(original.suffix(40))
+        let seed = "（你上一条话没说完，接着说下去，不要重复已经说过的部分，也不要重新开头。上一条的结尾是：「\(tail)」）"
+        let parts = PromptBuilder.buildParts(pack: pack,
+                                             history: Array(messages[..<index]),
+                                             newUserText: seed,
+                                             moodLine: MoodService.shared.promptLine)
+        var raw = ""
+        var truncated = false
+        do {
+            for try await chunk in engine.generate(parts: parts,
+                                                   params: GenerationParams()) {
+                if Task.isCancelled { throw CancellationError() }
+                raw += chunk
+                let partial = Self.partialSpoken(from: raw)
+                flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial)
+            }
+            truncated = engine.lastMetrics?.truncated == true
+        } catch {
+            // Stream error or stop: keep whatever formed.
+            truncated = true
+            if raw.isEmpty { return }
+        }
+        lastMetrics = engine.lastMetrics
+        let result = truncated
+            ? ThinkFilter.partialProcess(raw)
+            : ThinkFilter.process(raw)
+        var continuation = result.spoken
+        // The model sometimes re-says the tail it was
+        // anchored on; drop the overlap so the joined
+        // message does not stutter.
+        continuation = Self.dropOverlap(original: original,
+                                        continuation: continuation)
+        guard !continuation.isEmpty else { return }
+        updateMessage(id: messageID,
+                      text: original + continuation,
+                      unfinished: truncated)
+        speechOutput.speak(continuation)
+    }
+
+    /// Drops a continuation prefix that repeats the
+    /// original's suffix (longest overlap ≥4 chars,
+    /// capped at 40).
+    static func dropOverlap(original: String, continuation: String) -> String {
+        let originalChars = Array(original)
+        let continuationChars = Array(continuation)
+        let maxOverlap = min(originalChars.count, continuationChars.count, 40)
+        guard maxOverlap >= 4 else { return continuation }
+        for length in stride(from: maxOverlap, through: 4, by: -1) {
+            if Array(originalChars.suffix(length)) == Array(continuationChars.prefix(length)) {
+                return String(continuationChars.dropFirst(length))
+            }
+        }
+        return continuation
+    }
+
+    /// Rewrites one message in place (continuation
+    /// appends to it) and persists the whole history.
+    private func updateMessage(id: UUID, text: String, unfinished: Bool) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        messages[index].text = text
+        messages[index].unfinished = unfinished ? true : nil
+        persistAll()
+    }
+
+    private func persistAll() {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let lines = messages.compactMap { message -> String? in
+            guard let data = try? encoder.encode(message) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        try? (lines.joined(separator: "\n") + "\n")
+            .write(to: historyURL, atomically: true, encoding: .utf8)
     }
 
     // MARK: - Photo from iuL (vision path)

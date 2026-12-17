@@ -49,6 +49,11 @@ struct SpeedMetrics: Codable, Equatable {
     var generatedTokens: Int
     var prefixCacheHit: Bool
     var recordedAt: Date
+    /// True when generation stopped at the token budget
+    /// instead of end-of-generation (0.4.1): ChatStore
+    /// keeps the partial reply and marks it 未说完.
+    /// Nil on metrics recorded before 0.4.1.
+    var truncated: Bool? = nil
 
     private static let defaultsKey = "speedMetrics.last"
 
@@ -555,7 +560,7 @@ final class LlamaEngine: ChatEngine {
         // is ThinkFilter's job.
         let effectiveStops = params.stopStrings.filter { $0 != "\n\n" }
 
-        func finishMetrics() {
+        func finishMetrics(truncated: Bool = false) {
             let now = DispatchTime.now().uptimeNanoseconds
             let decodeSeconds = decodeStart.map { Double(now - $0) / 1_000_000_000 } ?? 0
             let metrics = SpeedMetrics(
@@ -567,7 +572,8 @@ final class LlamaEngine: ChatEngine {
                 promptTokens: promptTokens.count,
                 generatedTokens: generatedTokens,
                 prefixCacheHit: cacheHit,
-                recordedAt: Date())
+                recordedAt: Date(),
+                truncated: truncated)
             lastMetrics = metrics
             metrics.save()
             // Cold/cached benchmark tracks the first
@@ -585,6 +591,11 @@ final class LlamaEngine: ChatEngine {
             hasGeneratedThisProcess = true
         }
 
+        // Budget exit (0.4.1): the loop ends without EOG
+        // or a stop string only when maxTokens ran out —
+        // the reply is truncated and ChatStore keeps the
+        // partial text instead of losing it.
+        var hitBudget = true
         for _ in 0..<params.maxTokens {
             if isCancelled { finishMetrics(); return }
             guard let logitsPtr = llama_get_logits_ith(context, -1) else {
@@ -593,7 +604,7 @@ final class LlamaEngine: ChatEngine {
             let nVocab = Int(llama_vocab_n_tokens(vocab))
             let logits = Array(UnsafeBufferPointer(start: logitsPtr, count: nVocab))
             let token = sample(logits: logits, history: historyTokens, params: params, rng: &rng)
-            if llama_vocab_is_eog(vocab, token) { break }
+            if llama_vocab_is_eog(vocab, token) { hitBudget = false; break }
             historyTokens.append(token)
             generatedTokens += 1
             if decodeStart == nil { decodeStart = DispatchTime.now().uptimeNanoseconds }
@@ -632,7 +643,7 @@ final class LlamaEngine: ChatEngine {
                 throw EngineError.generationFailed("decode 失败（code \(rc)）")
             }
         }
-        finishMetrics()
+        finishMetrics(truncated: hitBudget)
     }
 
     /// Prefills tokens in n_batch chunks. Runs on `queue`.

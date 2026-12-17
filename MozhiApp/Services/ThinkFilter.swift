@@ -142,19 +142,14 @@ enum ThinkFilter {
     /// `previousSpoken` is accepted for call-site symmetry;
     /// the dedupe comparison itself runs in ChatStore via
     /// `dedupeFails`, after the short-input ladder.
-    static func process(_ raw: String,
-                        userText: String = "",
-                        previousSpoken _: String = "") -> Result {
+    /// Strips think segments from raw output (0.3.5
+    /// extraction, shared by process and partialProcess).
+    /// `burnedInThink` is true when an unclosed think
+    /// left nothing spoken before it.
+    private static func stripThink(_ raw: String)
+        -> (text: String, think: String, burnedInThink: Bool) {
         var text = raw
         var think = ""
-
-        // Think extraction (0.3.5): ordinary turns now
-        // pre-close think in the prompt, so the raw
-        // output is normally spoken text only. Still
-        // strip any think segment the model emits
-        // anyway, preserving spoken text around it; an
-        // unclosed think with nothing spoken before it
-        // means the budget burned thinking.
         if !text.contains("<think>"), let close = text.range(of: "</think>") {
             // Missing opening tag (Qwen3.5 quirk the PC
             // proxy repairs): everything before the
@@ -179,14 +174,20 @@ enum ThinkFilter {
             think = thinkParts.joined(separator: "\n")
             if unclosedThink,
                text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return Result(spoken: "", think: think, failure: .generic)
+                return ("", think, true)
             }
         }
         text = text.replacingOccurrences(of: "<think>", with: "")
             .replacingOccurrences(of: "</think>", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (text, think, false)
+    }
 
-        if text.isEmpty || looksLikeThink(text) {
+    static func process(_ raw: String,
+                        userText: String = "",
+                        previousSpoken _: String = "") -> Result {
+        let (text, think, burnedInThink) = stripThink(raw)
+        if burnedInThink || text.isEmpty || looksLikeThink(text) {
             return Result(spoken: "", think: think, failure: .generic)
         }
 
@@ -208,6 +209,107 @@ enum ThinkFilter {
             return Result(spoken: closed, think: think, failure: .shortInput)
         }
         return Result(spoken: closed, think: think, failure: .none)
+    }
+
+    /// Partial processing for a generation that stopped
+    /// mid-reply (0.4.1: token budget hit or stream
+    /// error). Same think stripping and meta dropping
+    /// as `process`, but the spoken part is preserved
+    /// whole: no 3-sentence cap and the unterminated
+    /// tail stays, because the message is marked 未说完
+    /// and "接着说" continues from that tail. The
+    /// 23:16 test lost a long generation entirely when
+    /// it truncated; partial text is never thrown away
+    /// when anything speakable exists.
+    static func partialProcess(_ raw: String,
+                               userText: String = "") -> Result {
+        let (text, think, burnedInThink) = stripThink(raw)
+        if burnedInThink || text.isEmpty || looksLikeThink(text) {
+            return Result(spoken: "", think: think, failure: .generic)
+        }
+        let closed = closeSentences(text, maxSentences: 40,
+                                    keepUnterminatedTail: true)
+        if closed.isEmpty || isMetaNarration(closed) {
+            return Result(spoken: "", think: think, failure: .generic)
+        }
+        if !anchorOk(spoken: closed, userText: userText) {
+            return Result(spoken: closed, think: think, failure: .shortInput)
+        }
+        return Result(spoken: closed, think: think, failure: .none)
+    }
+
+    // MARK: - Fabricated-dialogue guard (0.4.1)
+
+    /// Quoted segments and speaker lines in a reply —
+    /// the shapes an invented transcript takes.
+    /// Speaker lines ("iuL：…") are flagged: two of
+    /// them that the history does not contain are a
+    /// transcript by shape alone, whatever their length.
+    static func quotedSegments(in text: String)
+        -> [(text: String, speakerLine: Bool)] {
+        var out: [(text: String, speakerLine: Bool)] = []
+        let patterns = [#"「([^」]{4,})」"#, #"“([^”]{4,})”"#, #"\"([^\"]{4,})\""#]
+        let nsText = text as NSString
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for match in regex.matches(in: text,
+                                       range: NSRange(location: 0, length: nsText.length)) {
+                out.append((nsText.substring(with: match.range(at: 1)), false))
+            }
+        }
+        let speakerPrefixes = ["他：", "他:", "我：", "我:", "你：", "你:",
+                               "iuL：", "iuL:", "莫栀：", "莫栀:"]
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            for prefix in speakerPrefixes where trimmed.hasPrefix(prefix) {
+                out.append((String(trimmed.dropFirst(prefix.count)), true))
+            }
+        }
+        return out
+    }
+
+    /// Punctuation/space-stripped form for quote lookup.
+    static func normalizedForQuoteCheck(_ text: String) -> String {
+        String(text.filter {
+            !$0.isWhitespace
+                && !"，。！？!?…、；：·~\"'“”‘’「」『』（）()【】".contains($0)
+        })
+    }
+
+    /// Fabricated-dialogue guard (0.4.1): the reply
+    /// carries quoted dialogue that the real history
+    /// does not contain — the 23:16 test recited an
+    /// invented transcript mixed from examples and
+    /// cloud dialogue. Quoting his actual words back
+    /// passes (the segment is in the history corpus);
+    /// short quotes under 6 normalized characters are
+    /// ignored. Fails on one long invented quote
+    /// (≥25 chars) or two invented segments totalling
+    /// ≥20 chars. ChatStore retries once, then falls
+    /// back to an honest no-record line.
+    static func fabricatedDialogueFails(spoken: String,
+                                        historyTexts: [String]) -> Bool {
+        let segments = quotedSegments(in: spoken)
+        guard !segments.isEmpty else { return false }
+        let corpus = historyTexts.map(normalizedForQuoteCheck)
+            .joined(separator: "\u{1}")
+        var unfoundCount = 0
+        var unfoundChars = 0
+        var longestUnfound = 0
+        var unfoundSpeakerLines = 0
+        for segment in segments {
+            let normalized = normalizedForQuoteCheck(segment.text)
+            guard normalized.count >= 6 else { continue }
+            if !corpus.contains(normalized) {
+                unfoundCount += 1
+                unfoundChars += normalized.count
+                longestUnfound = max(longestUnfound, normalized.count)
+                if segment.speakerLine { unfoundSpeakerLines += 1 }
+            }
+        }
+        return longestUnfound >= 16
+            || (unfoundCount >= 2 && unfoundChars >= 20)
+            || unfoundSpeakerLines >= 2
     }
 
     // MARK: - Short-input guard (PC proxy v2.9 port)
@@ -628,10 +730,16 @@ enum ThinkFilter {
         return Double(ascii) / Double(letters.count) > 0.6
     }
 
-    /// Keep at most 3 sentences, remove duplicate sentences anywhere,
-    /// cut glued repeats ("我在我在我在"), drop self-instruction
-    /// sentences. Returns "" when nothing speakable remains.
-    static func closeSentences(_ text: String) -> String {
+    /// Keep at most `maxSentences` sentences, remove
+    /// duplicate sentences anywhere, cut glued repeats
+    /// ("我在我在我在"), drop self-instruction
+    /// sentences. Returns "" when nothing speakable
+    /// remains. Partial processing (0.4.1) raises the
+    /// cap and keeps the unterminated tail: a truncated
+    /// reply's tail is where "接着说" resumes from.
+    static func closeSentences(_ text: String,
+                               maxSentences: Int = 3,
+                               keepUnterminatedTail: Bool = false) -> String {
         var sentences: [String] = []
         var current = ""
         for ch in text {
@@ -644,8 +752,10 @@ enum ThinkFilter {
         let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tail.isEmpty {
             // Unterminated tail: keep only if it reads complete enough;
-            // a tail ending in a comma is a truncation, drop it.
-            if !tail.hasSuffix("，") && !tail.hasSuffix(",") {
+            // a tail ending in a comma is a truncation, drop it —
+            // unless this is a partial reply, whose tail is kept
+            // and marked 未说完 instead of discarded.
+            if keepUnterminatedTail || (!tail.hasSuffix("，") && !tail.hasSuffix(",")) {
                 sentences.append(tail)
             }
         }
@@ -667,7 +777,7 @@ enum ThinkFilter {
             if seen.contains(trimmed) { continue }
             seen.insert(trimmed)
             kept.append(trimmed)
-            if kept.count == 3 { break }
+            if kept.count == maxSentences { break }
         }
         var joined = kept.joined()
         joined = truncateGluedRepeat(joined)
