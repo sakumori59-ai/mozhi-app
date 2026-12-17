@@ -32,10 +32,47 @@ enum PromptBuilder {
         case genericRetry(Int)
         case shortInputFirst
         case shortInputSecond
+        /// Strong short-input prefill (0.3.1): think is
+        /// pre-closed and the spoken reply opens with a
+        /// token-catching lead, so the first attempt catches
+        /// the input by construction and no retry ladder is
+        /// paid. The Int rotates the lead on the single
+        /// allowed retry.
+        case shortInputStrong(Int)
         case dedupe
     }
 
+    /// Spoken leads for the strong short-input prefill.
+    /// Rotated so consecutive short replies never share an
+    /// opening (dedupe by construction).
+    static func spokenLead(userText: String,
+                           previousSpoken: String,
+                           offset: Int) -> String {
+        guard let token = ThinkFilter.anchorToken(userText) else { return "" }
+        let leads: [String]
+        if ThinkFilter.isDigitToken(token) {
+            leads = ["\(token)，跟上了。", "数到\(token)了。",
+                     "\(token)，我陪你数。", "嗯，\(token)，接着。"]
+        } else {
+            leads = ["收到\(token)，", "\(token)，听见了。", "嗯，\(token)，"]
+        }
+        let previousOpening = ThinkFilter.opening12(previousSpoken)
+        for i in 0..<leads.count {
+            let lead = leads[(offset + i) % leads.count]
+            if ThinkFilter.opening12(lead) != previousOpening {
+                return lead
+            }
+        }
+        return leads[offset % leads.count]
+    }
+
     static func anchor(for mode: AnchorMode, userText: String) -> String {
+        anchor(for: mode, userText: userText, previousSpoken: "")
+    }
+
+    static func anchor(for mode: AnchorMode,
+                       userText: String,
+                       previousSpoken: String) -> String {
         switch mode {
         case .standard:
             return thinkAnchor
@@ -43,6 +80,16 @@ enum PromptBuilder {
             return retryAnchors[min(max(level - 1, 0), retryAnchors.count - 1)]
         case .dedupe:
             return retryAnchors[1]
+        case .shortInputStrong(let offset):
+            // Think pre-closed, spoken lead prefilled: the
+            // model only continues the reply, spending no
+            // tokens thinking and none missing the token.
+            // ChatStore prepends the same lead to the raw
+            // output before ThinkFilter runs.
+            return "<think>\n他刚才说的我听懂了。</think>\n"
+                + spokenLead(userText: userText,
+                             previousSpoken: previousSpoken,
+                             offset: offset)
         case .shortInputFirst:
             if let token = ThinkFilter.anchorToken(userText),
                !ThinkFilter.isDigitToken(token) {
@@ -86,6 +133,7 @@ enum PromptBuilder {
                            newUserText: String,
                            anchorMode: AnchorMode = .standard,
                            moodLine: String = "",
+                           previousSpoken: String = "",
                            now: Date = Date()) -> PromptParts {
         var prefix = turn(role: "system", content: staticSystemText(pack: pack))
         for example in pack.examples {
@@ -116,7 +164,7 @@ enum PromptBuilder {
         }
         tail += turn(role: "user", content: newUserText)
 
-        tail += "<|im_start|>assistant\n\(anchor(for: anchorMode, userText: newUserText))"
+        tail += "<|im_start|>assistant\n\(anchor(for: anchorMode, userText: newUserText, previousSpoken: previousSpoken))"
         return PromptParts(staticPrefix: prefix, dynamicTail: tail)
     }
 

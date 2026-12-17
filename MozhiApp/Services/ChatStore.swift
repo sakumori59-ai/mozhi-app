@@ -215,8 +215,19 @@ final class ChatStore: ObservableObject {
                                                  history: history,
                                                  newUserText: userText,
                                                  anchorMode: anchorMode,
-                                                 moodLine: MoodService.shared.promptLine)
-            var raw = ""
+                                                 moodLine: MoodService.shared.promptLine,
+                                                 previousSpoken: previousSpoken)
+            // Strong short-input prefill: the lead lives in
+            // the prompt, so prepend it to the raw output
+            // before filtering (the generation only carries
+            // the continuation).
+            var lead = ""
+            if case .shortInputStrong(let offset) = anchorMode {
+                lead = PromptBuilder.spokenLead(userText: userText,
+                                                previousSpoken: previousSpoken,
+                                                offset: offset)
+            }
+            var raw = lead
             for try await chunk in engine.generate(parts: parts, params: params) {
                 if Task.isCancelled { throw CancellationError() }
                 raw += chunk
@@ -233,39 +244,44 @@ final class ChatStore: ObservableObject {
 
         var spoken = ""
         do {
-            var result = try await generateOnce(anchorMode: .standard,
-                                                params: GenerationParams())
-            // Generic failures (leak / empty): escalate like
-            // the PC proxy v2.6, at most twice.
-            var genericLevel = 0
-            while result.failure == .generic, genericLevel < 2 {
-                genericLevel += 1
+            // Short anchor inputs start with the strong
+            // prefill (0.3.1): think pre-closed, catching
+            // lead prefilled, 160-token budget — the first
+            // attempt catches by construction, so the old
+            // two-retry ladder (the main source of short-
+            // turn slowness) is gone. Normal turns keep the
+            // full budget and stream; after warmup their
+            // first token only pays the tail prefill.
+            let isAnchorTurn = ThinkFilter.anchorToken(userText) != nil
+            var result = isAnchorTurn
+                ? try await generateOnce(anchorMode: .shortInputStrong(0),
+                                         params: GenerationParams().shortInputFirst())
+                : try await generateOnce(anchorMode: .standard,
+                                         params: GenerationParams())
+            // Generic failures (leak / empty): one retry
+            // with the strong anchor, then the fallback —
+            // never a second paid generation (0.3.1).
+            if result.failure == .generic {
                 result = try await generateOnce(
-                    anchorMode: .genericRetry(genericLevel),
-                    params: GenerationParams().escalated(level: genericLevel))
+                    anchorMode: isAnchorTurn ? .shortInputStrong(1) : .genericRetry(2),
+                    params: isAnchorTurn
+                        ? GenerationParams().shortInputRetry()
+                        : GenerationParams().escalated(level: 1))
             }
             if result.failure == .shortInput {
-                // v2.9 ladder: retry at temp 0.9, retry at
-                // temp 0.6, then the deterministic fallback
-                // over the best usable body seen.
+                // One retry with a rotated lead, then the
+                // deterministic fallback over the best
+                // usable body seen.
                 var fallbackSource = result.spoken
-                let first = try await generateOnce(
-                    anchorMode: .shortInputFirst,
-                    params: GenerationParams().shortInputRetry(second: false))
-                if first.failure == .none {
-                    spoken = first.spoken
+                let retried = try await generateOnce(
+                    anchorMode: .shortInputStrong(1),
+                    params: GenerationParams().shortInputRetry())
+                if retried.failure == .none {
+                    spoken = retried.spoken
                 } else {
-                    if !first.spoken.isEmpty { fallbackSource = first.spoken }
-                    let second = try await generateOnce(
-                        anchorMode: .shortInputSecond,
-                        params: GenerationParams().shortInputRetry(second: true))
-                    if second.failure == .none {
-                        spoken = second.spoken
-                    } else {
-                        if !second.spoken.isEmpty { fallbackSource = second.spoken }
-                        spoken = ThinkFilter.shortInputFallback(userText: userText,
-                                                                spoken: fallbackSource)
-                    }
+                    if !retried.spoken.isEmpty { fallbackSource = retried.spoken }
+                    spoken = ThinkFilter.shortInputFallback(userText: userText,
+                                                            spoken: fallbackSource)
                 }
             } else if result.failure == .none {
                 spoken = result.spoken

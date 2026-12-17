@@ -119,13 +119,22 @@ struct GenerationParams {
         return copy
     }
 
-    /// Short-input retries (PC proxy v2.9): first retry runs
-    /// hotter (temp 0.9), second cooler (temp 0.6); both raise
-    /// the repeat penalty and take a fresh seed.
-    func shortInputRetry(second: Bool) -> GenerationParams {
+    /// Short-input turns (0.3.1): the strong prefill closes
+    /// think and opens with the catching lead, so a short
+    /// budget is plenty and the turn stays fast. First
+    /// attempt temp 0.7; the single allowed retry runs
+    /// hotter with a fresh seed and a rotated lead.
+    func shortInputFirst() -> GenerationParams {
         var copy = self
-        copy.temperature = second ? 0.6 : 0.9
+        copy.maxTokens = 160
+        return copy
+    }
+
+    func shortInputRetry() -> GenerationParams {
+        var copy = self
+        copy.temperature = 0.9
         copy.repeatPenalty = 1.15
+        copy.maxTokens = 160
         copy.seed = UInt32.random(in: 1...UInt32.max)
         return copy
     }

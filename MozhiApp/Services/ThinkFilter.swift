@@ -59,9 +59,109 @@ enum ThinkFilter {
         "User says", "最多", "不超过", "只能说", "字数", "一次最多"
     ]
 
+    /// Meta-narration leak (2026-12-17 19:34 phone test: input
+    /// "3" produced the spoken inner monologue "他发的是数字
+    /// 3，我要把 3 接住，顺便加点情绪，让他觉得我在认真跟
+    /// 他聊，而不是机械地回应。"). The old sentence-initial
+    /// "他" rule only dropped sentences of at most 24 chars,
+    /// so this long analysis sentence sailed through. Meta
+    /// narration is now scored: strong markers (phrases that
+    /// only occur when the model narrates its own reply plan)
+    /// count 2, weak planning patterns count 1; a sentence
+    /// scoring >= 2 is meta and is never spoken. Ordinary
+    /// speech stays clean: "2跟上。这轮接着来" scores 0
+    /// ("这轮" alone is normal speech, not a marker).
+    private static let metaStrongMarkers = [
+        "他发的是数字", "我要把", "让他觉得", "机械地回应",
+        "认真跟他聊", "他刚才说的我听懂了", "回话里要带上",
+        "别只回", "先接住再说", "顺便加点情绪", "加点情绪",
+        "接住它回话", "接住这个数字", "他在等我回话",
+        "我想清楚再开口", "我先想想他", "我在认真跟他"
+    ]
+
+    private static let metaWeakPatterns = [
+        #"^他(发的是|说的是|问的是|刚才|现在|在等|想要|应该)"#,
+        #"我要(把|让|先|给)"#,
+        #"(顺便|然后|再)加点"#,
+        #"让他(觉得|感觉)"#,
+        #"(接住|跟上)他"#,
+        #"这轮(我|要|得)"#,
+        #"我(应该|需要|得)(先|把|让|接)"#,
+        #"(机械|敷衍)地(回应|回复)"#,
+        #"认真(跟他|陪他)(聊|说)"#,
+        #"先接住(再|他|这个)"#
+    ]
+
+    static func metaScore(_ text: String) -> Int {
+        var score = 0
+        for marker in metaStrongMarkers where text.contains(marker) {
+            score += 2
+        }
+        for pattern in metaWeakPatterns
+        where text.range(of: pattern, options: .regularExpression) != nil {
+            score += 1
+        }
+        return score
+    }
+
+    static func isMetaNarration(_ text: String) -> Bool {
+        if metaScore(text) >= 2 { return true }
+        // Any single meta sentence poisons the whole text.
+        for sentence in splitSentences(text) where metaScore(sentence) >= 2 {
+            return true
+        }
+        return false
+    }
+
+    private static func splitSentences(_ text: String) -> [String] {
+        var out: [String] = []
+        var current = ""
+        for ch in text {
+            current.append(ch)
+            if "。！？…".contains(ch) {
+                out.append(current)
+                current = ""
+            }
+        }
+        if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            out.append(current)
+        }
+        return out
+    }
+
     /// Sentence-initial markers of self-instruction that must never be
     /// spoken verbatim (PC proxy last-resort filter).
     private static let instructionPrefixes = ["他", "别", "不要", "不能"]
+
+    /// Chinese meta-instruction phrasing (0.3.1, after the
+    /// 2026-12-17 phone test leaked "他发的是数字 3，我要把 3
+    /// 接住，顺便加点情绪，让他觉得我在认真跟他聊，而不是
+    /// 机械地回应。" as a spoken reply): the 4B model copies
+    /// the short-input anchor's own wording into speech. Any
+    /// spoken sentence carrying these markers is think that
+    /// escaped, wherever it sits and however long it is —
+    /// the old guard only dropped short leading sentences.
+    private static let metaMarkers = [
+        "他发的是", "他刚才发", "他说的是", "他发了", "我要把",
+        "我要先", "回话里要", "回话必须", "先接住", "接住这个数字",
+        "接住它回话", "顺便加点", "加点情绪", "让他觉得",
+        "机械地回应", "认真跟他聊", "不要只回", "别只回",
+        "开头不要用", "上一句的开头", "我想清楚再开口",
+        "我先想想他", "他现在什么状态", "他在等我回话",
+        "说一两句就好", "要接住", "把这个数字接住",
+        "回话要带上", "回话里带上", "先想想他现在"
+    ]
+
+    private static let metaPrefixes = [
+        "他发", "他刚发", "我要", "回话", "先想", "我想清楚",
+        "应该回", "需要回", "先接住"
+    ]
+
+    static func isMetaInstruction(_ sentence: String) -> Bool {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        if metaMarkers.contains(where: { trimmed.contains($0) }) { return true }
+        return metaPrefixes.contains { trimmed.hasPrefix($0) }
+    }
 
     /// `previousSpoken` is accepted for call-site symmetry;
     /// the dedupe comparison itself runs in ChatStore via
@@ -95,7 +195,7 @@ enum ThinkFilter {
         }
 
         let closed = closeSentences(text)
-        if closed.isEmpty {
+        if closed.isEmpty || isMetaNarration(closed) {
             return Result(spoken: "", think: think, failure: .generic)
         }
         if !anchorOk(spoken: closed, userText: userText) {
@@ -283,6 +383,7 @@ enum ThinkFilter {
     }
 
     static func looksLikeThink(_ text: String) -> Bool {
+        if isMetaNarration(text) { return true }
         for marker in leakMarkers where text.contains(marker) {
             return true
         }
@@ -325,6 +426,11 @@ enum ThinkFilter {
         for sentence in sentences {
             let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
+            // Meta narration is dropped at any position and
+            // any length (the 19:34 leak was a 40+ char
+            // sentence starting with "他", past the old
+            // 24-char leading-instruction rule).
+            if metaScore(trimmed) >= 2 { continue }
             if instructionPrefixes.contains(where: { trimmed.hasPrefix($0) }),
                trimmed.count <= 24, kept.isEmpty {
                 continue // leading self-instruction, never spoken

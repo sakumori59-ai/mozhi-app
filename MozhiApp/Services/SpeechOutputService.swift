@@ -1,18 +1,20 @@
 import Foundation
 import AVFoundation
 
-/// Her spoken voice on the phone. Preferred: her Fish Audio
-/// clone voice (online synthesis, cached, 1.08 pace via
-/// time-pitch). Fallback: AVSpeechSynthesizer with a Chinese
-/// female voice at the same finalized pacing. Settings shows
-/// which voice is actually in use. Only the spoken text is
-/// read; think content never reaches this service
-/// (ThinkFilter separates it upstream).
+/// Her spoken voice on the phone. Priority (iuL 2026-12-17):
+/// her local GPT-SoVITS clone pack (offline, VoicePackService)
+/// > Fish Audio clone (online synthesis, cached) >
+/// AVSpeechSynthesizer Chinese female voice — all at the
+/// finalized 1.08 pace. Settings shows which voice is
+/// actually in use. Only the spoken text is read; think
+/// content never reaches this service (ThinkFilter separates
+/// it upstream).
 @MainActor
 final class SpeechOutputService: ObservableObject {
     static let shared = SpeechOutputService()
 
     enum VoiceKind {
+        case localPack
         case fishClone
         case system
     }
@@ -31,15 +33,21 @@ final class SpeechOutputService: ObservableObject {
     private let synthesizer = AVSpeechSynthesizer()
     private let delegateBox = SynthesizerDelegate()
     private let fish = FishSpeechService.shared
+    private let voicePack = VoicePackService.shared
     private var speakTask: Task<Void, Never>?
 
     var voiceStatusLine: String {
+        if voicePack.isReady {
+            return currentVoice == .localPack
+                ? "当前声音：她的本地克隆音色（离线）。"
+                : "当前声音：本地音色包已就绪，下次朗读用她自己的声音（离线）。"
+        }
         if fish.isConfigured {
             return currentVoice == .fishClone
                 ? "当前声音：她的 Fish 克隆音色。"
                 : "当前声音：系统女声（Fish 已配好，下次朗读先试克隆音色）。"
         }
-        return "当前声音：系统女声。填好 Fish API Key 和克隆音色 ID 后自动换她的声音。"
+        return "当前声音：系统女声。导入本地音色包后自动换她自己的声音（离线）。"
     }
 
     private init() {
@@ -55,23 +63,31 @@ final class SpeechOutputService: ObservableObject {
         let cleaned = Self.cleanForSpeech(text)
         guard !cleaned.isEmpty else { return }
         stop()
-        if fish.isConfigured {
-            isSpeaking = true
-            speakTask = Task { [weak self] in
-                guard let self else { return }
-                if await fish.play(cleaned) {
-                    currentVoice = .fishClone
-                    // Fish owns isPlaying; mirror its end.
-                    while fish.isPlaying, !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                    }
-                    if !Task.isCancelled { isSpeaking = false }
-                } else {
-                    currentVoice = .system
-                    speakWithSystemVoice(cleaned)
+        isSpeaking = true
+        speakTask = Task { [weak self] in
+            guard let self else { return }
+            // 1) Local clone pack (offline).
+            if voicePack.isReady, await voicePack.play(cleaned) {
+                currentVoice = .localPack
+                while voicePack.isPlaying, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
                 }
+                if !Task.isCancelled { isSpeaking = false }
+                return
             }
-        } else {
+            if Task.isCancelled { return }
+            // 2) Fish online clone.
+            if fish.isConfigured, await fish.play(cleaned) {
+                currentVoice = .fishClone
+                // Fish owns isPlaying; mirror its end.
+                while fish.isPlaying, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+                if !Task.isCancelled { isSpeaking = false }
+                return
+            }
+            if Task.isCancelled { return }
+            // 3) System voice.
             currentVoice = .system
             speakWithSystemVoice(cleaned)
         }
@@ -90,6 +106,7 @@ final class SpeechOutputService: ObservableObject {
     func stop() {
         speakTask?.cancel()
         speakTask = nil
+        voicePack.stop()
         fish.stop()
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
