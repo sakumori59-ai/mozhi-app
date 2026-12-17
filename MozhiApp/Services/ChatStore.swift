@@ -210,8 +210,11 @@ final class ChatStore: ObservableObject {
         // so the stream is buffered for the turn and only
         // the checked final text is shown.
         let isAnchorTurn = ThinkFilter.anchorToken(userText) != nil
+        // Semantic short kinds (0.3.6) run to 9
+        // characters ("作到哪儿了", "你是不是烦我了");
+        // shortKind is the authority for the strong path.
         let isShortReplyTurn = !isAnchorTurn
-            && ThinkFilter.isShortReplyInput(userText)
+            && PromptBuilder.shortKind(for: userText, history: history) != nil
         let isShortTurn = isAnchorTurn || isShortReplyTurn
         let bufferStream = isShortTurn
         // Lead rotation advances every turn, so consecutive
@@ -237,7 +240,8 @@ final class ChatStore: ObservableObject {
                 ? ThinkFilter.shortInputFallback(userText: userText, spoken: body)
                 : PromptBuilder.shortReplyFallback(userText: userText,
                                                    previousSpoken: previousSpoken,
-                                                   offset: offset)
+                                                   offset: offset,
+                                                   history: history)
         }
 
         func generateOnce(anchorMode: PromptBuilder.AnchorMode,
@@ -257,11 +261,13 @@ final class ChatStore: ObservableObject {
             if case .shortInputStrong(let offset) = anchorMode {
                 lead = PromptBuilder.spokenLead(userText: userText,
                                                 previousSpoken: previousSpoken,
-                                                offset: offset)
+                                                offset: offset,
+                                                history: history)
             } else if case .shortReplyStrong(let offset) = anchorMode {
                 lead = PromptBuilder.shortReplyLead(userText: userText,
                                                     previousSpoken: previousSpoken,
-                                                    offset: offset)
+                                                    offset: offset,
+                                                    history: history)
             }
             var raw = lead
             for try await chunk in engine.generate(parts: parts, params: params) {
@@ -285,9 +291,11 @@ final class ChatStore: ObservableObject {
             // prefilled (anchor 160 tokens, short-reply
             // 200) — the first attempt lands by
             // construction, so no retry ladder is paid.
-            // Normal turns keep the full budget and stream;
-            // after warmup their first token only pays the
-            // tail prefill.
+            // Normal turns pre-close think too (0.3.5):
+            // the anchor sentence inside the closed
+            // think carries the direction, generation
+            // starts at the first visible token, and
+            // streaming shows it immediately.
             var result = isShortTurn
                 ? try await generateOnce(anchorMode: strongMode(offset: turnOffset),
                                          params: strongFirstParams())
@@ -575,13 +583,16 @@ final class ChatStore: ObservableObject {
         llamaEngine.cancelGeneration()
     }
 
-    /// Spoken-so-far from a partial raw stream: everything after
-    /// the think close tag, tags stripped. Empty while thinking.
-    static func partialSpoken(from raw: String) -> String {        guard let close = raw.range(of: "</think>") else { return "" }
-        return String(raw[close.upperBound...])
-            .replacingOccurrences(of: "<think>", with: "")
-            .replacingOccurrences(of: "</think>", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Spoken-so-far from a partial raw stream. Every
+    /// anchor mode pre-closes think since 0.3.5, so
+    /// raw output is spoken text from the first token;
+    /// `ThinkFilter.visibleText` still hides any think
+    /// segment the model emits anyway, so streaming
+    /// shows the first visible token immediately
+    /// instead of waiting for a `</think>` that the
+    /// pre-closed prompt never generates.
+    static func partialSpoken(from raw: String) -> String {
+        ThinkFilter.visibleText(from: raw, startsInsideThink: false)
     }
 
     /// Real engine when a model is imported and loads; otherwise

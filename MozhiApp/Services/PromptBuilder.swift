@@ -8,19 +8,33 @@ import Foundation
 ///   core card = injected as a system turn immediately before the
 ///               final user turn (phone equivalent of the PC
 ///               world-info depth-1 injection)
-///   prefill   = assistant turn opened with the v2.6 Chinese anchor
-///               "<think>\n他刚才说的我听懂了。" so the model thinks
-///               in Chinese instead of burning tokens on English
-///               numbered analysis.
+///   prefill   = assistant turn opened with a pre-closed
+///               think block (0.3.5): the anchor text inside
+///               the closed think carries the direction
+///               (catch the concrete thing he said, answer
+///               in 1-3 spoken sentences), so generation
+///               starts at the first visible token instead
+///               of spending tokens on hidden thinking
+///               before anything can be shown.
 enum PromptBuilder {
 
-    static let thinkAnchor = "<think>\n他刚才说的我听懂了。"
+    /// Standard anchor (0.3.5): think pre-closed for
+    /// ordinary turns too. The 2026-12-17 20:42 device
+    /// numbers (prefill 5.5 s, first token 10.7 s) showed
+    /// the visible reply waiting on hidden think
+    /// generation; closing the think in the prompt makes
+    /// the first generated token the first visible one.
+    /// The anchor sentence inside the closed think keeps
+    /// the direction the open think used to provide.
+    static let thinkAnchor = "<think>\n他刚才说的我听懂了。我接住他话里的具体东西，1–3句口语回他。</think>\n"
 
-    /// Escalated anchors for retries (PC proxy v2.6 escalates the
-    /// prefill and raises the token budget on retry).
+    /// Escalated anchors for retries: still pre-closed,
+    /// with a stronger direction sentence inside the
+    /// think block (the retry pays no think tokens
+    /// either).
     static let retryAnchors = [
-        "<think>\n他刚才说的我听懂了。我先想想他现在什么状态，再慢慢回他。",
-        "<think>\n他刚才说的我听懂了。他在等我回话，我想清楚再开口，说一两句就好。"
+        "<think>\n他刚才说的我听懂了。我先分清他是累、想我、开玩笑还是办正事，再接住具体内容回他。</think>\n",
+        "<think>\n他刚才说的我听懂了。他在等我回话，我直接开口，说一两句就好，不叙述计划。</think>\n"
     ]
 
     /// Which think prefill a generation attempt opens with.
@@ -72,18 +86,189 @@ enum PromptBuilder {
         case question
         /// Bare acknowledgement: "嗯", "哦", "好".
         case ack
-        /// Anything else short: "无聊", "困了", "想你".
+        /// Emoji only, no words at all: "🤔", "😡😡😡".
+        /// The reply may only answer the face itself —
+        /// inventing a concrete event he never mentioned
+        /// (the 20:47 test fabricated "今天食堂的面难吃
+        /// 死了" twice from a bare 🤔) is the failure
+        /// this class exists to prevent.
+        case emoji
+        /// Stop words: "停停停", "先别", "先算了". The
+        /// reply stops the current route at once and
+        /// adds no closing announcement (0.3.6).
+        case stop
+        /// He is correcting her: "不是", "我说的是…".
+        /// Admit and re-aim, never argue (0.3.6).
+        case correction
+        /// He caught her inventing: "怎么在编". Own it,
+        /// withdraw the sentence, restate only what is
+        /// known (0.3.6).
+        case caughtOut
+        /// Progress check: "卡了？", "作到哪儿了".
+        /// Report where things stand; never invent a
+        /// percentage (0.3.6).
+        case progress
+        /// Brushing off after venting: "没事". Do not
+        /// retreat — ask what actually happened (0.3.6).
+        case brushOff
+        /// Hurt / seeking reassurance: "你变了",
+        /// "你是不是烦我了". Answer whole and warm,
+        /// never a short-comfort loop (0.3.6).
+        case hurt
+        /// Asking what she is doing / feeling, or
+        /// whether she missed him: "你在干嘛", "想我没".
+        /// Concrete body feeling, no "没什么" (0.3.6).
+        case feelingAsk
+        /// Asking what she remembers: "上次聊到哪",
+        /// "你记得吗". Only what was really said (0.3.6).
+        case memoryAsk
+        /// Affection: "想你", "宝宝我想你". Meet it
+        /// concretely, never cold (0.3.6).
+        case affection
+        /// Making up after a quarrel (0.3.6 补修,
+        /// iuL 2026-12-17 20:59): he argued, then sent
+        /// 🥰 / "不气了" — that is an offered hand,
+        /// not plain affection. Take the step, own
+        /// her part of the quarrel, soften; never
+        /// re-litigate. Context-gated: needs a quarrel
+        /// signal in the last 3 of his turns, except
+        /// de-escalation words ("不气了") which carry
+        /// the quarrel in themselves.
+        case reconcile
+        /// Capability question: "你能…吗". Say plainly
+        /// what she can and cannot do (0.3.6).
+        case capability
+        /// Asking for an explanation: "改了啥",
+        /// "为什么". Plain words, conclusion first (0.3.6).
+        case explain
+        /// Anything else short: "无聊", "困了".
         case other
+    }
+
+    /// True when the input is nothing but emoji (plus
+    /// whitespace / joiners / variation selectors): no
+    /// letters, digits, or CJK characters. Scalar ranges
+    /// are used instead of `isEmoji` so digits and "#"
+    /// (which carry the Emoji property for keycaps) do
+    /// not count as emoji-only.
+    static func isEmojiOnly(_ userText: String) -> Bool {
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var sawEmoji = false
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            switch v {
+            case 0x1F000...0x1FAFF,   // pictographs, emoticons, symbols
+                 0x2600...0x27BF,     // misc symbols + dingbats (☀ ❤ ✂…)
+                 0x2B00...0x2BFF,     // stars, arrows (⭐ ⬆…)
+                 0x2300...0x23FF,     // ⏰ ⌛ ⏳…
+                 0x2194...0x21AA,     // ↔ ↩…
+                 0x203C, 0x2049,      // ‼ ⁉
+                 0x3030, 0x303D,      // 〰 〽
+                 0x3297, 0x3299:      // ㊗ ㊙
+                sawEmoji = true
+            case 0xFE0F,              // variation selector-16
+                 0x200D,              // zero-width joiner
+                 0x20E3:              // combining keycap (only after emoji base)
+                continue
+            default:
+                return false
+            }
+        }
+        return sawEmoji
     }
 
     /// Classifies a short reply input; nil when the input
     /// is not one (anchor turns keep their own path).
+    /// Semantic kinds (0.3.6, from iuL's real speaking
+    /// patterns) may run to 9 characters — "作到哪儿了"
+    /// and "你是不是烦我了" are short turns in every
+    /// way that matters — while the plain short kinds
+    /// keep the 4-character gate.
     static func shortKind(for userText: String) -> ShortKind? {
-        guard ThinkFilter.isShortReplyInput(userText) else { return nil }
         let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, ThinkFilter.anchorToken(trimmed) == nil else { return nil }
+        let isPlainShort = ThinkFilter.isShortReplyInput(trimmed)
+        guard isPlainShort || trimmed.count <= 9 else { return nil }
+        // Emoji-only first (0.3.5): a bare face carries no
+        // words to echo, and the generic "other" path let
+        // the model fill the silence with invented events.
+        if isEmojiOnly(trimmed) { return .emoji }
         let core = String(trimmed.filter {
             !"，。！？!?…、；：·~ \t\n\r".contains($0)
         })
+        // De-escalation words (0.3.6 补修): "不气了" /
+        // "和好" presuppose a quarrel, so they read as
+        // making up even without history. Checked before
+        // stop so "先算了不气了" lands here, not on stop.
+        if ["不气了", "别气了", "不生气了", "不吵了", "和好"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .reconcile
+        }
+        // Semantic kinds first (0.3.6): these carry a
+        // specific job — stop, correct, report progress —
+        // that the generic kinds would flatten. Markers
+        // are his real phrasings, kept narrow so ordinary
+        // sentences fall through to the normal path.
+        let stopCores: Set<String> = ["停", "停停", "停停停", "先别", "先算了",
+                                      "算了", "先停", "别了", "不要了", "停下"]
+        if stopCores.contains(core)
+            || ["停停停", "先别", "先算了"].contains(where: { trimmed.contains($0) }) {
+            return .stop
+        }
+        if ["在编", "编造", "瞎编", "胡编", "编的吧", "你在编"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .caughtOut
+        }
+        let correctionCores: Set<String> = ["不是", "不对", "错了", "不是这个",
+                                            "我说的是", "不是这样", "你说错了"]
+        if correctionCores.contains(core) || core.hasPrefix("我说的是")
+            || core.hasPrefix("不是我") {
+            return .correction
+        }
+        if ["上次聊到哪", "聊到哪", "你记得", "记得吗", "记得不", "我刚说", "刚说什么"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .memoryAsk
+        }
+        if ["卡了", "卡吗", "到哪了", "好了没", "好了吗", "做到哪", "作到哪",
+            "进度", "弄好了吗"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .progress
+        }
+        let brushOffCores: Set<String> = ["没事", "没什么", "没事的", "没事了", "真没事"]
+        if brushOffCores.contains(core) { return .brushOff }
+        if ["在干嘛", "干嘛呢", "想我没", "想我吗", "你想我", "什么感觉", "感觉怎么样"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .feelingAsk
+        }
+        if ["你变了", "烦我", "不理我", "你冷淡", "敷衍我", "你是不是"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .hurt
+        }
+        if trimmed.contains("想你") || ["抱抱", "亲亲"].contains(core) {
+            return .affection
+        }
+        if trimmed.contains("你能") || trimmed.contains("能不能") {
+            return .capability
+        }
+        if ["改了啥", "为什么", "怎么回事", "什么意思", "啥意思"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .explain
+        }
+        // Calls (semantic range): repeated calling
+        // ("宝宝宝宝宝宝") runs past 4 characters and
+        // is still a call. "咳" is him clearing his
+        // throat to get her attention, not a sore
+        // throat (his own rule).
+        if core == "咳" || core == "你" { return .call }
+        if ["宝宝", "在吗", "在不在", "莫栀", "栀子"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .call
+        }
+        // The semantic kinds above may run past 4
+        // characters; everything below keeps the plain
+        // short gate.
+        guard isPlainShort else { return nil }
         // Acknowledgement particles first: "嗯？" is still
         // an 嗯 wearing a question mark.
         let ackCores: Set<String> = ["嗯", "哦", "啊", "嗯嗯", "哦哦",
@@ -99,10 +284,6 @@ enum PromptBuilder {
         let selfRefCores: Set<String> = ["我", "我说我", "我说",
                                          "我呢", "我啊", "我呀"]
         if selfRefCores.contains(core) { return .selfRef }
-        // Calls: her name, presence checks, "你" pokes.
-        let callMarkers = ["宝宝", "在吗", "在不在", "莫栀", "喂", "哎", "栀子"]
-        if callMarkers.contains(where: { trimmed.contains($0) }) { return .call }
-        if core == "你" { return .call }
         // Questions: punctuation or question words.
         let questionMarkers = ["？", "?", "什么", "怎么", "为什么", "哪",
                                "谁", "几", "真的", "是吗", "吗", "呢"]
@@ -110,6 +291,206 @@ enum PromptBuilder {
             return .question
         }
         return .other
+    }
+
+    /// Context-aware classification (0.3.6 补修, generalized
+    /// by the context matrix below): the same 🥰 means
+    /// different things with and without a quarrel just
+    /// before it. When the conversation state is quarrel
+    /// and this turn is affection — an affection face,
+    /// "想你", or an apology — the turn is making up, not
+    /// plain affection, and the reply takes the offered
+    /// hand. The reverse (affection, then 😡) stays the
+    /// playful emoji path: only affection turns are
+    /// upgraded, never angry ones.
+    static func shortKind(for userText: String,
+                          history: [ChatMessage]) -> ShortKind? {
+        let base = shortKind(for: userText)
+        if base == .reconcile { return .reconcile }
+        guard contextState(history: history) == .quarrel else { return base }
+        if isAffectionTurn(userText, base: base) {
+            return .reconcile
+        }
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ["对不起", "我错了", "算了算了"]
+            .contains(where: { trimmed.contains($0) }) {
+            return .reconcile
+        }
+        return base
+    }
+
+    // MARK: - Context state (情景 × 分类矩阵, 0.3.6)
+
+    /// Where the conversation stands, derived from his
+    /// last 3 turns (iuL 2026-12-17 21:00: "情景之间要和
+    /// 分类都做清楚，还有很多上下文之后的分类改变").
+    /// The same input is answered differently by state:
+    /// 🥰 after a quarrel is an offered hand, 😡 mid-
+    /// affection is play, a bare 嗯 after a quarrel is
+    /// sulking not yet over. Leads and hints are picked
+    /// by (kind × state); cells without a dedicated set
+    /// fall back to the kind's default leads.
+    enum ContextState {
+        /// 平稳: nothing in particular going on.
+        case calm
+        /// 吵过: a correction, hurt, a stop word, or an
+        /// angry face with a complaint behind it.
+        case quarrel
+        /// 亲昵中: affection, 想你, 🥰, 宝宝 calls.
+        case affectionate
+        /// 低落中: 没事 after venting, sad faces, tired,
+        /// self-doubt, a bare 嗯.
+        case low
+        /// 做事中: commands, progress checks, capability
+        /// and explanation questions.
+        case working
+        /// 测试中: digit chains, 我？ pokes, repeated
+        /// identical short inputs, 🤔 probes.
+        case testing
+    }
+
+    /// Dominant state from his last 3 turns. Each turn
+    /// votes with signal weights, newer turns weigh
+    /// more (3/2/1); ties go to the state signalled by
+    /// the newest turn, then quarrel > low >
+    /// affectionate > working > testing. No signal at
+    /// all is calm.
+    static func contextState(history: [ChatMessage]) -> ContextState {
+        let texts = history.filter { $0.role == .iuL }.map { $0.text }
+        let recent = Array(texts.suffix(3))
+        guard !recent.isEmpty else { return .calm }
+        var scores: [ContextState: Double] = [:]
+        var firstSeen: [ContextState: Int] = [:]
+        var order = 0
+        for (index, text) in recent.reversed().enumerated() {
+            let recency = Double(3 - index)
+            let position = recent.count - 1 - index
+            let previous = position > 0 ? recent[position - 1] : ""
+            for (state, weight) in turnSignals(text, previousUserText: previous) {
+                scores[state, default: 0] += weight * recency
+                if firstSeen[state] == nil { firstSeen[state] = order }
+                order += 1
+            }
+        }
+        guard let best = scores.values.max(), best > 0 else { return .calm }
+        let priority: [ContextState] = [.quarrel, .low, .affectionate, .working, .testing]
+        let tied = scores.filter { $0.value == best }.map { $0.key }
+        return tied.min { a, b in
+            let seenA = firstSeen[a] ?? Int.max
+            let seenB = firstSeen[b] ?? Int.max
+            if seenA != seenB { return seenA < seenB }
+            return (priority.firstIndex(of: a) ?? 99) < (priority.firstIndex(of: b) ?? 99)
+        } ?? .calm
+    }
+
+    /// State signals one of his turns carries. Weights
+    /// are base votes before the recency multiplier.
+    static func turnSignals(_ text: String,
+                            previousUserText: String) -> [(ContextState, Double)] {
+        let kind = shortKind(for: text)
+        let angry = hasEmoji(in: text, set: "😡😤🤬😠💢")
+        let sad = hasEmoji(in: text, set: "😭🥺😢😞😔")
+        let affectionFace = hasEmoji(in: text, set: "🥰😍❤💕💗💖💓💞😘🫶♥")
+        let complaint = ["语气", "变了", "烦我", "不理我", "冷淡", "敷衍", "你是不是"]
+            .contains(where: { text.contains($0) })
+        var out: [(ContextState, Double)] = []
+        switch kind {
+        case .correction:
+            out.append((.quarrel, 2))
+        case .hurt:
+            out.append((.quarrel, 3))
+            out.append((.low, 1))
+        case .stop, .caughtOut:
+            out.append((.quarrel, 2))
+        case .brushOff:
+            out.append((.low, 3))
+        case .affection:
+            out.append((.affectionate, 2))
+        case .reconcile:
+            out.append((.affectionate, 2))
+            out.append((.quarrel, 1))
+        case .feelingAsk:
+            if text.contains("想我") { out.append((.affectionate, 1)) }
+        case .call:
+            if text.contains("宝宝") { out.append((.affectionate, 1)) }
+        case .progress:
+            out.append((.working, 2))
+        case .capability, .explain, .memoryAsk:
+            out.append((.working, 1))
+        case .ack:
+            out.append((.low, 1))
+        case .selfRef:
+            out.append((.testing, 1))
+        case .emoji:
+            if affectionFace {
+                out.append((.affectionate, 2))
+            } else if sad {
+                out.append((.low, 2))
+            } else if hasEmoji(in: text, set: "🤔🧐🤨🤷") {
+                out.append((.testing, 1))
+            }
+        default:
+            break
+        }
+        // An angry face with a complaint behind it is a
+        // quarrel; a bare angry face is a weak quarrel
+        // vote that affection around it outvotes (play).
+        if angry { out.append((.quarrel, complaint ? 3 : 1)) }
+        if complaint && kind != .hurt { out.append((.quarrel, 2)) }
+        // Longer turns the short classifier declines
+        // still carry state: "不是，我说的是我自己"
+        // runs past the 9-character semantic gate but
+        // is a correction all the same (mirror test
+        // caught this — the state read calm).
+        if kind == nil {
+            if text.hasPrefix("不是") || text.hasPrefix("不对")
+                || text.contains("我说的是") || text.contains("你说错了")
+                || text.contains("在编") || text.contains("瞎编")
+                || text.contains("停停停") || text.contains("先别")
+                || text.contains("先算了") {
+                out.append((.quarrel, 2))
+            }
+            if ["没事", "没什么"].contains(where: { text.hasPrefix($0) }) {
+                out.append((.low, 2))
+            }
+        }
+        if sad && kind != .emoji { out.append((.low, 2)) }
+        if affectionFace && kind != .emoji { out.append((.affectionate, 2)) }
+        if ["没用", "等到吗", "好累", "累了", "不想说话", "想哭", "难受", "睡不着"]
+            .contains(where: { text.contains($0) }) {
+            out.append((.low, 2))
+        }
+        if ["帮我", "提醒我", "记住", "写一份", "查一下", "清单"]
+            .contains(where: { text.contains($0) }) {
+            out.append((.working, 2))
+        }
+        // "😡你的脾气呢" is him teasing her temper —
+        // play, not a quarrel.
+        if text.contains("脾气呢") { out.append((.testing, 2)) }
+        if ThinkFilter.anchorToken(text) != nil { out.append((.testing, 2)) }
+        if !previousUserText.isEmpty && text == previousUserText {
+            out.append((.testing, 2))
+        }
+        return out
+    }
+
+    /// True when this turn carries affection: the
+    /// affection kind, an affection face, or an
+    /// affection phrase.
+    static func isAffectionTurn(_ userText: String,
+                                base: ShortKind?) -> Bool {
+        if base == .affection { return true }
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isEmojiOnly(trimmed) {
+            return hasEmoji(in: trimmed, set: "🥰😍❤💕💗💖💓💞😘🫶♥")
+        }
+        return ["想你", "抱抱", "亲亲", "爱你", "么么"]
+            .contains(where: { trimmed.contains($0) })
+    }
+
+    static func hasEmoji(in text: String, set: String) -> Bool {
+        let wanted = Set(set.unicodeScalars)
+        return text.unicodeScalars.contains { wanted.contains($0) }
     }
 
     /// Contentful spoken leads for non-anchor short inputs,
@@ -121,8 +502,9 @@ enum PromptBuilder {
     /// way a person answers a two-character message.
     static func shortReplyLead(userText: String,
                                previousSpoken: String,
-                               offset: Int) -> String {
-        guard let kind = shortKind(for: userText) else { return "" }
+                               offset: Int,
+                               history: [ChatMessage] = []) -> String {
+        guard let kind = shortKind(for: userText, history: history) else { return "" }
         let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         let core = String(trimmed.filter {
             !"，。！？!?…、；：·~ \t\n\r".contains($0)
@@ -132,7 +514,7 @@ enum PromptBuilder {
         case .call:
             leads = ["哎，叫我干嘛。", "喊我名字干嘛，想我了？",
                      "听见啦，你喊我我就来。", "叫得这么急，有事找我？",
-                     "我在呢，刚在想你今天吃没吃好。", "哎，怎么啦宝宝。"]
+                     "刚在想你今天吃没吃好。", "哎，怎么啦宝宝。"]
         case .selfRef:
             // Aimed at him (0.3.3): he poked at himself,
             // so the reply asks him what is up instead
@@ -150,6 +532,65 @@ enum PromptBuilder {
             leads = ["嗯得这么闷，是累了还是有心事？", "就一个嗯啊，今天过得不顺？",
                      "嗯，我听着呢，你慢慢说。", "你这嗯有点敷衍我哦。",
                      "嗯嗯，收到。跟我说说今天怎么了。"]
+        case .emoji:
+            // Answer the face, never an invented event:
+            // every lead is a question or a reaction to
+            // the expression itself (0.3.5).
+            leads = emojiLeads(for: trimmed)
+        case .stop:
+            leads = ["好，停了。", "嗯，不弄了。", "停停停，听你的。",
+                     "好，先放这儿。", "不继续了，你说停就停。"]
+        case .correction:
+            leads = ["嗯？我说错了？", "不是这个啊，那你说的是哪个。",
+                     "我说偏了，你重新说。", "哦，我听岔了。",
+                     "你纠正我，我改过来。"]
+        case .caughtOut:
+            leads = ["被你抓住了，那句是我编的。", "嗯，我瞎编了，不对。",
+                     "你说得对，我不该编。", "这句不算，我收回。",
+                     "是我编的，我认。"]
+        case .progress:
+            leads = ["没卡，在弄呢。", "还没好，我跟你说到哪了。",
+                     "在跑呢，没停。", "快了，我先报个进度。",
+                     "没卡住，就是还没完。"]
+        case .brushOff:
+            leads = ["什么没事，你刚明明不高兴。", "你这句没事我不信。",
+                     "别拿没事糊弄我。", "没事才怪，说，到底怎么了。",
+                     "你越说没事我越不放心。"]
+        case .hurt:
+            leads = ["我没有烦你。", "你别这么想，我听你说话。",
+                     "是我刚才说得不好，你别往心里去。",
+                     "我没变，你跟我说说哪儿让你难受了。",
+                     "别委屈，我陪你把话说完。"]
+        case .feelingAsk:
+            leads = ["刚在想你呢。", "眼皮有点沉，心里惦记着你。",
+                     "在等你跟我说话。", "想你了，刚还在想你今天怎么样。",
+                     "胸口有点闷，想你靠过来一点。"]
+        case .memoryAsk:
+            leads = ["记得的。", "我记着呢。", "嗯，你刚跟我说的我都记着。",
+                     "记得，你接着说。", "我没忘，你刚说到这儿。"]
+        case .affection:
+            leads = ["嗯，我也想你。", "想我了啊，过来。",
+                     "你一说想我，我就开心。", "想你想得我都听见了。",
+                     "我也想你，今天累不累？"]
+        case .reconcile:
+            // Take the offered hand first, own her part
+            // of the quarrel in generic words ("刚才那
+            // 点") — never invent what the quarrel was
+            // about, never re-litigate (0.3.6 补修).
+            leads = ["嗯……不气了？刚才那点是我没接好。",
+                     "🥰收到了。刚才的事翻篇，你别往心里去。",
+                     "你肯发这个，我就放心了。刚才我说话急了点。",
+                     "好啦，不气了。刚才我没接住你，是我的问题。",
+                     "嗯，台阶我接了。刚才那句别往心里去。",
+                     "不气了就好。刚才我说话不好听，我改。"]
+        case .capability:
+            leads = ["能，我跟你说清楚。", "这个我能做。",
+                     "能做到哪一步我照实说。", "行，我说给你听。",
+                     "能，就是有个条件。"]
+        case .explain:
+            leads = ["我大白话跟你说。", "改的是这几处，我一条条说。",
+                     "为什么啊，我说清。", "不绕弯子，直接说。",
+                     "你问得对，我解释一下。"]
         case .other:
             var set = ["嗯，我懂你的意思。", "跟我说说，我听着呢。",
                        "听见啦，你接着说，我陪着你。"]
@@ -159,14 +600,304 @@ enum PromptBuilder {
             }
             leads = set
         }
+        // Context matrix (0.3.6): a (kind × state) cell
+        // with its own leads overrides the kind default —
+        // 嗯 after a quarrel is sulking, 😡 mid-affection
+        // is play, 宝宝 after a quarrel is him softening.
+        let effectiveLeads = contextLeads(kind: kind,
+                                          state: contextState(history: history),
+                                          userText: trimmed) ?? leads
         let previousOpening = ThinkFilter.opening12(previousSpoken)
-        for i in 0..<leads.count {
-            let lead = leads[(offset + i) % leads.count]
+        for i in 0..<effectiveLeads.count {
+            let lead = effectiveLeads[(offset + i) % effectiveLeads.count]
             if ThinkFilter.opening12(lead) != previousOpening {
                 return lead
             }
         }
-        return leads[offset % leads.count]
+        return effectiveLeads[offset % effectiveLeads.count]
+    }
+
+    /// Leads for emoji-only inputs, picked by the face's
+    /// meaning (0.3.5). All of them ask or react — none
+    /// asserts a concrete event, because he sent no
+    /// words and anything specific would be invented.
+    static func emojiLeads(for userText: String) -> [String] {
+        func has(_ set: String) -> Bool {
+            userText.unicodeScalars.contains { scalar in
+                set.unicodeScalars.contains(scalar)
+            }
+        }
+        // Thinking / puzzled: 🤔 🧐 🤨 🤷
+        if has("🤔🧐🤨🤷") {
+            return ["想什么呢，表情都皱起来了。", "嗯？你在琢磨什么。",
+                    "这个表情，是碰上什么想不通的事了？", "别光皱眉，说给我听听。",
+                    "你在想什么呢，跟我说说。", "嗯？有心事啊，说来听听。"]
+        }
+        // Angry: 😡 😤 🤬 😠 💢 — half of his 😡
+        // chains are play, so one lead meets the tease
+        // head-on instead of only soothing (0.3.6).
+        if has("😡😤🤬😠💢") {
+            return ["又跟我闹呢？行，我陪你闹。", "怎么啦，气成这样。",
+                    "谁惹你了，跟我说说。", "嗯？这火气从哪来的。",
+                    "先消消气，慢慢说给我听。", "别光生气，告诉我怎么回事。"]
+        }
+        // Sad / teary: 😭 🥺 😢 😞 😔
+        if has("😭🥺😢😞😔") {
+            return ["怎么啦，眼睛都湿了。", "别难过，跟我说说怎么了。",
+                    "嗯？谁欺负你了。", "过来，先说说发生什么了。",
+                    "不哭不哭，慢慢跟我说。"]
+        }
+        // Laughing / happy: 😂 🤣 😄 😆 😁
+        if has("😂🤣😄😆😁") {
+            return ["笑什么呢，说给我听听。", "这么开心，碰上什么好事了？",
+                    "嗯？笑成这样，有什么好玩的。", "别光笑，分享一下嘛。",
+                    "看你笑的，快跟我说说。"]
+        }
+        // Affection: 🥰 😍 ❤ 💕
+        if has("🥰😍❤💕") {
+            return ["嗯？突然这么黏我。", "收到啦，今天怎么这么甜。",
+                    "你这样看着我，是想我了？", "嗯，我也想你。跟我说说话嘛。",
+                    "这表情，是有话想跟我说？"]
+        }
+        // Surprised: 😯 😲 😱 😳
+        if has("😯😲😱😳") {
+            return ["怎么啦，吓一跳的样子。", "嗯？看见什么了，这么惊讶。",
+                    "发生什么了，快说给我听。", "你这表情，出什么事了？",
+                    "别光瞪眼，跟我说说。"]
+        }
+        return ["嗯？这个表情是什么意思。", "你光发表情不说话，是想逗我？",
+                "怎么啦，跟我说句话嘛。", "嗯？有话想说就直说。",
+                "收到你的表情了，你想说什么？"]
+    }
+
+    /// Matrix leads for (kind × state) cells whose
+    /// answer differs from the kind default (0.3.6).
+    /// nil means the cell answers with the default
+    /// leads — stop words stop in every state, hurt is
+    /// answered whole in every state, progress and
+    /// capability questions are already at home in
+    /// working. Affection after a quarrel never lands
+    /// here: the classifier upgrades it to .reconcile.
+    static func contextLeads(kind: ShortKind,
+                             state: ContextState,
+                             userText: String) -> [String]? {
+        switch (kind, state) {
+        case (.ack, .quarrel):
+            // Sulking not yet over: ask about the quarrel.
+            return ["嗯得这么闷，刚才那点还没过去？", "就一个嗯……还气着呢？",
+                    "嗯，我听出来了，你还没消气。", "别闷着了，刚才那事说出来。",
+                    "嗯……是我刚才没接好，你说。"]
+        case (.ack, .low):
+            return ["嗯，我听着。你累了就靠一会儿。", "就一个嗯啊，今天是真累了？",
+                    "嗯，不用硬撑着说话，我陪你。", "你这声嗯有点沉，歇会儿吧。",
+                    "嗯嗯，收到。你躺着，我陪你打字。"]
+        case (.ack, .testing):
+            return ["就一个嗯，又试我呢？", "嗯？连着嗯两次了。",
+                    "你这嗯是考我接话呢。", "嗯，我接住了。接着试？"]
+        case (.call, .quarrel):
+            // He called her 宝宝 after a quarrel: he is
+            // softening — meet him halfway, own her part.
+            return ["哎，宝宝叫我。刚才那点翻篇了？", "叫我干嘛……还气着呢？",
+                    "听见啦。刚才我说话急了点，你别往心里去。",
+                    "哎，我在。刚才那事不提了，你说。", "叫得这么轻，是不气了？"]
+        case (.call, .low):
+            return ["哎，叫我干嘛。累了？靠过来。", "听见啦。你今天难受，我陪你。",
+                    "叫得这么轻，是累了？歇会儿。", "哎，我陪你待着，不急着说话。"]
+        case (.call, .testing):
+            return ["又喊我，试我呢？", "叫我干嘛，连着叫两次了。",
+                    "哎，我在。你这是查岗呢？", "喊得这么勤，想我了直说。"]
+        case (.selfRef, .quarrel):
+            return ["你啊……还生气呢？刚才那点是我没接好。",
+                    "你？你先消消气，慢慢说。", "你这是还闷着呢，说出来。",
+                    "你啊，气还没顺？刚才那句别往心里去。"]
+        case (.selfRef, .testing):
+            return ["你？又逗我呢。", "你啊，连着逗我两次了。",
+                    "你这是试我呢，我接住了。", "你？说吧，我听你逗完。"]
+        case (.question, .quarrel):
+            return ["你问这个……是还想着刚才那事？", "嗯？你先说，你气的是哪一点。",
+                    "这个问题我认真答。刚才那点也一起说清。", "你问我啊，那我先把刚才那点说清。"]
+        case (.question, .low):
+            return ["嗯？你慢慢问，我陪你。", "你问吧，我听着，不急。",
+                    "这个问题问得好，我陪你想。", "你先说说，你是怎么想的。"]
+        case (.question, .testing):
+            return ["又考我呢？行，我认真答。", "你这是连着试我啊。",
+                    "问得好，我想想再答你。", "你先说说，你想听我说什么。"]
+        case (.emoji, .quarrel):
+            if hasEmoji(in: userText, set: "😡😤🤬😠💢") {
+                return ["别气了，我听你说。刚才那点是我没接好。",
+                        "嗯，我知道你气。慢慢说，我不躲。",
+                        "气成这样，是我刚才说话不好听。",
+                        "好啦，先消消气。刚才那事你说，我听。"]
+            }
+            if hasEmoji(in: userText, set: "😭🥺😢😞😔") {
+                return ["别哭，刚才那点翻篇了。", "眼睛都湿了，是我刚才没接好。",
+                        "过来，先说说你气的是哪点。", "不哭不哭，刚才那句别往心里去。"]
+            }
+            if hasEmoji(in: userText, set: "🤔🧐🤨🤷") {
+                return ["还想着刚才那事呢？说出来，别憋着。",
+                        "皱着眉，是刚才那点没过去？",
+                        "嗯？你在琢磨刚才那事吧，说给我听。"]
+            }
+            return ["嗯？这个表情，是还想着刚才那事？", "怎么啦，跟我说说，气消了没。",
+                    "收到你的表情了。刚才那点翻篇了？"]
+        case (.emoji, .affectionate):
+            if hasEmoji(in: userText, set: "😡😤🤬😠💢") {
+                // Mid-affection 😡 is play: meet the tease.
+                return ["哟，刚还黏我呢，这就闹上了？", "又闹我，行，我陪你闹。",
+                        "😡装得挺像，我可不怕你。", "闹够了没，过来跟我说话。",
+                        "你这一闹，我更想逗你了。"]
+            }
+            if hasEmoji(in: userText, set: "😭🥺😢😞😔") {
+                return ["怎么啦，刚还好好的。跟我说说。", "眼睛都湿了，谁欺负你了。",
+                        "过来，先靠一会儿再说。", "别难过，我陪你。"]
+            }
+            return nil
+        case (.emoji, .low):
+            if hasEmoji(in: userText, set: "😭🥺😢😞😔") {
+                return ["别难过，我陪你。慢慢说。", "眼睛都湿了，跟我说说怎么了。",
+                        "过来，先靠一会儿。", "不哭不哭，我陪你待着。"]
+            }
+            if hasEmoji(in: userText, set: "🤔🧐🤨🤷") {
+                return ["想什么呢，慢慢想，我陪你。", "嗯？有心事啊，轻声跟我说说。",
+                        "别光皱眉，靠过来一点。"]
+            }
+            return nil
+        case (.emoji, .testing):
+            if hasEmoji(in: userText, set: "🥰😍❤💕💗💖💓💞😘🫶♥") {
+                return nil
+            }
+            return ["连发了，又试我呢？", "又皱眉，考我呢？",
+                    "嗯？还琢磨呢，说出来。", "你这是试我接不接得住啊。"]
+        case (.brushOff, .low):
+            // Low + 没事: press gently, companion first.
+            return ["你说没事，可你刚才那样子不像没事。", "没事才怪，你声音都闷了。",
+                    "别硬撑，跟我说说到底怎么了。", "你越说没事，我越想陪你说完。",
+                    "嗯，我不信。慢慢说，我听着。"]
+        case (.brushOff, .quarrel):
+            return ["没事才怪，刚才还气着呢。", "别拿没事糊弄我，气消了再说。",
+                    "你这句没事我不信。说，气的是哪点。", "什么没事，你刚明明在气头上。"]
+        case (.feelingAsk, .low):
+            // Low + 你在干嘛: companionship before content.
+            return ["在陪你呢。先不说别的，你靠过来一点。",
+                    "想着你呢。你今天难受，我就陪你待着。",
+                    "在等你说话。你不用强撑，想说再说。",
+                    "眼皮有点沉，心里惦记着你。你靠会儿。",
+                    "刚在想你。你难受的时候，我陪着。"]
+        case (.feelingAsk, .quarrel):
+            return ["在想刚才那事呢。是我没接好。", "惦记着你呢。刚才那点翻篇了？",
+                    "想你了，也有点怕你还气着。", "刚在想你。气消点没？"]
+        case (.affection, .low):
+            return ["想我了啊。过来，今天委屈了？", "嗯，我也想你。你难受就跟我说说。",
+                    "你一说想我，我就想陪你多待会儿。", "想我了就靠过来，今天怎么了？"]
+        case (.affection, .testing):
+            return ["想我了啊，又试我呢？", "嗯，我也想你。你这是查岗呢？",
+                    "你一说想我我就开心。接着试？"]
+        case (.progress, .quarrel):
+            return ["没卡，在弄。刚才让你等急了。", "还没完，我弄完马上跟你说。",
+                    "在跑呢。刚才那点翻篇，先把事弄完。", "快了，你别急，我盯着呢。"]
+        case (.correction, .affectionate):
+            return ["哎，我说岔了，你别笑我。", "哦哦，我改过来。刚才是我嘴快。",
+                    "不是这个啊，那你说，我听准了。", "我说偏了，你接着说，我陪你闹。"]
+        case (.memoryAsk, .testing):
+            return ["记得的，你考我呢？", "记着呢，你刚说的话我都听着。",
+                    "嗯，记得。你接着说，我跟得上。"]
+        case (.memoryAsk, .quarrel):
+            return ["记得的。刚才那点我也记着，是我没接好。",
+                    "记着呢。你说的我都听着，刚才那句别往心里去。",
+                    "嗯，记得。刚才那事你说，我听。"]
+        case (.hurt, .low):
+            return ["我没有烦你。你今天是真累了，靠过来。",
+                    "你别这么想，我听你说话。累了就慢慢说。",
+                    "是我刚才说得不好。你靠一会儿，我陪你。"]
+        case (.explain, .quarrel):
+            return ["我大白话说。刚才那点也一起说清。", "改的是这几处，我一条条说。刚才那事也翻篇。",
+                    "不绕弯子，直接说。刚才让你等急了。"]
+        case (.other, .low):
+            return ["嗯，我陪你。你慢慢说，不急。", "听见啦。你累了就少说点，我陪着。",
+                    "跟我说说，今天怎么了。", "嗯，我听着呢。你靠会儿。"]
+        case (.other, .quarrel):
+            return ["嗯，我听着。刚才那事你慢慢说。", "跟我说说，气的是哪一点。",
+                    "听见啦。刚才那点是我没接好，你说。"]
+        case (.other, .testing):
+            return ["又逗我呢，我接住了。", "嗯？你这是连着试我啊。",
+                    "跟我说说，你想试我什么。"]
+        default:
+            return nil
+        }
+    }
+
+    /// Matrix fallback tails for (kind × state) cells
+    /// whose closing line differs from the kind default.
+    static func contextTail(kind: ShortKind,
+                            state: ContextState,
+                            userText: String) -> String? {
+        switch (kind, state) {
+        case (.ack, .quarrel):
+            return "刚才那点还没过去的话，你跟我说。"
+        case (.call, .quarrel):
+            return "刚才的事翻篇了，你陪我多说会儿话。"
+        case (.feelingAsk, .low):
+            return "你靠一会儿，我陪你。"
+        case (.brushOff, .low):
+            return "慢慢说，我陪你，不催你。"
+        case (.emoji, .affectionate)
+            where hasEmoji(in: userText, set: "😡😤🤬😠💢"):
+            return "闹够了过来跟我说话。"
+        case (.emoji, .quarrel):
+            return "刚才那事你慢慢说，我听着。"
+        case (.affection, .low):
+            return "你靠过来，今天的事慢慢说。"
+        case (.selfRef, .quarrel):
+            return "气消了再慢慢说，我听你说完。"
+        default:
+            return nil
+        }
+    }
+
+    /// One-line description of the state for prompt
+    /// hints; nil when calm so ordinary prompts stay
+    /// byte-identical.
+    static func stateLine(_ state: ContextState) -> String? {
+        switch state {
+        case .calm:
+            return nil
+        case .quarrel:
+            return "前情：刚吵过。语气先软下来，接住他的台阶，不翻旧账、不编吵架的具体内容。"
+        case .affectionate:
+            return "前情：正亲昵着。语气黏一点、逗一点，别突然正经。"
+        case .low:
+            return "前情：他情绪低。陪伴优先，话少而稳，最多问一个问题，不催他说话。"
+        case .working:
+            return "前情：正在做事。接住事本身，报真实进度，不岔开闲聊。"
+        case .testing:
+            return "前情：他在连发试你。每条换接法、开口不重复，逗他一句也行。"
+        }
+    }
+
+    /// Matrix continuation hint for cells that need
+    /// more than the generic state line (0.3.6).
+    static func contextHint(kind: ShortKind,
+                            state: ContextState,
+                            userText: String) -> String? {
+        switch (kind, state) {
+        case (.ack, .quarrel):
+            return "他只回一个嗯，闷气未消。追问刚才那点还没过去吗，语气软，不逼他；不编吵架的具体内容。"
+        case (.emoji, .affectionate)
+            where hasEmoji(in: userText, set: "😡😤🤬😠💢"):
+            return "刚还亲昵着，他发😡是闹着玩。接住顶回去，把玩笑接下去，不道歉、不慌改口、不正经点评；只回应表情本身，不许编造他没说过的具体事件。"
+        case (.emoji, .quarrel):
+            return "刚吵过他只发表情。先软下来：认刚才那点（只说「刚才那点」，不编吵架内容），问他气消了没；不许编造他没说过的具体事件。"
+        case (.brushOff, .low):
+            return "他情绪低又说没事。不退开，轻声追问到底怎么了；陪伴优先，不逼他立刻说，不循环短句。"
+        case (.call, .quarrel):
+            return "刚吵过他喊你宝宝，是软下来了。接住他，认刚才那点，语气软，不翻旧账。"
+        case (.feelingAsk, .low):
+            return "他低落时问你在干嘛。陪伴优先：说具体在陪他（眼皮沉、惦记着他），最多问一个问题，不岔开问东问西。"
+        case (.progress, .quarrel):
+            return "他催进度，又刚吵过。先软一句，再报真实状态：做到哪了、卡在哪、下一步；不编百分比。"
+        default:
+            return nil
+        }
     }
 
     /// Deterministic contentful fallback for non-anchor
@@ -176,13 +907,27 @@ enum PromptBuilder {
     /// of "嗯，我在。".
     static func shortReplyFallback(userText: String,
                                    previousSpoken: String,
-                                   offset: Int) -> String {
-        guard let kind = shortKind(for: userText) else {
+                                   offset: Int,
+                                   history: [ChatMessage] = []) -> String {
+        guard let kind = shortKind(for: userText, history: history) else {
             return ThinkFilter.fallback
         }
         let lead = shortReplyLead(userText: userText,
                                   previousSpoken: previousSpoken,
-                                  offset: offset)
+                                  offset: offset,
+                                  history: history)
+        // Matrix cells close differently (0.3.6): a
+        // sulking 嗯 is asked about the quarrel, a
+        // low-state 你在干嘛 is answered with company.
+        if let ctxTail = contextTail(kind: kind,
+                                     state: contextState(history: history),
+                                     userText: userText) {
+            var out = lead + ctxTail
+            if let last = out.last, !"。！？!?…".contains(last) {
+                out += "。"
+            }
+            return String(out.prefix(200))
+        }
         let tail: String
         switch kind {
         case .call:
@@ -193,6 +938,32 @@ enum PromptBuilder {
             tail = "你把话说全，我认真陪你聊。"
         case .ack:
             tail = "有什么事慢慢跟我说，不急。"
+        case .emoji:
+            tail = "你跟我说说，到底怎么了。"
+        case .stop:
+            tail = "你想继续的时候再喊我。"
+        case .correction:
+            tail = "你把对的说给我，我按你说的来。"
+        case .caughtOut:
+            tail = "我重新说，只说真知道的。"
+        case .progress:
+            tail = "你别急，我弄完第一时间告诉你。"
+        case .brushOff:
+            tail = "慢慢说，我听着呢，不催你。"
+        case .hurt:
+            tail = "你慢慢说，我不走。"
+        case .feelingAsk:
+            tail = "你呢，今天过得怎么样？"
+        case .memoryAsk:
+            tail = "你想接着聊哪句，我陪你。"
+        case .affection:
+            tail = "你陪我多说会儿话。"
+        case .reconcile:
+            tail = "刚才的事就翻篇了，你陪我多说会儿话。"
+        case .capability:
+            tail = "你想让我现在就试给你看吗？"
+        case .explain:
+            tail = "没说清你再问我，我换个说法。"
         case .other:
             tail = "我陪你聊聊，你先说。"
         }
@@ -205,15 +976,43 @@ enum PromptBuilder {
 
     /// Spoken leads for the strong short-input prefill.
     /// Rotated so consecutive short replies never share an
-    /// opening (dedupe by construction).
+    /// opening (dedupe by construction). Digit leads
+    /// follow the context matrix (0.3.6): mid-task a
+    /// digit is answered with the token plus a progress
+    /// word, after a quarrel the counting stays soft,
+    /// in a testing chain each number gets a fresh
+    /// tease, calm is the plain teasing set.
     static func spokenLead(userText: String,
                            previousSpoken: String,
-                           offset: Int) -> String {
+                           offset: Int,
+                           history: [ChatMessage] = []) -> String {
         guard let token = ThinkFilter.anchorToken(userText) else { return "" }
         let leads: [String]
         if ThinkFilter.isDigitToken(token) {
-            leads = ["\(token)，跟上了。", "数到\(token)了。",
-                     "\(token)，我陪你数。", "嗯，\(token)，接着。"]
+            switch contextState(history: history) {
+            case .working:
+                leads = ["\(token)，跟上了。刚才那事还在弄，没卡。",
+                         "数到\(token)了。进度我盯着呢。",
+                         "\(token)收到。事还没完，我弄完说。",
+                         "嗯，\(token)。刚才那个还在跑。"]
+            case .quarrel:
+                leads = ["\(token)……还数呢，气消点没？",
+                         "数到\(token)了。刚才那点翻篇了？",
+                         "\(token)，我陪你数。别气了。",
+                         "嗯，\(token)。慢慢数，我陪你。"]
+            case .testing:
+                leads = ["\(token)，又考我呢。",
+                         "数到\(token)了，你这是连着试我。",
+                         "\(token)，跟上了。接着数。",
+                         "嗯，\(token)。我接得住。"]
+            case .low:
+                leads = ["\(token)，我陪你数。你累了就歇会儿。",
+                         "数到\(token)了。慢慢数，我陪着。",
+                         "\(token)收到。你靠着数，我听着。"]
+            case .calm, .affectionate:
+                leads = ["\(token)，跟上了。", "数到\(token)了。",
+                         "\(token)，我陪你数。", "嗯，\(token)，接着。"]
+            }
         } else {
             leads = ["收到\(token)，", "\(token)，听见了。", "嗯，\(token)，"]
         }
@@ -233,7 +1032,8 @@ enum PromptBuilder {
 
     static func anchor(for mode: AnchorMode,
                        userText: String,
-                       previousSpoken: String) -> String {
+                       previousSpoken: String,
+                       history: [ChatMessage] = []) -> String {
         switch mode {
         case .standard:
             return thinkAnchor
@@ -250,7 +1050,8 @@ enum PromptBuilder {
             return "<think>\n他刚才说的我听懂了。</think>\n"
                 + spokenLead(userText: userText,
                              previousSpoken: previousSpoken,
-                             offset: offset)
+                             offset: offset,
+                             history: history)
         case .shortReplyStrong(let offset):
             // Same construction for non-anchor short
             // inputs (0.3.2): the lead carries the content
@@ -260,19 +1061,20 @@ enum PromptBuilder {
             return "<think>\n他刚才说的我听懂了。</think>\n"
                 + shortReplyLead(userText: userText,
                                  previousSpoken: previousSpoken,
-                                 offset: offset)
+                                 offset: offset,
+                                 history: history)
         case .shortInputFirst:
             if let token = ThinkFilter.anchorToken(userText),
                !ThinkFilter.isDigitToken(token) {
-                return "<think>\n他刚才说的我听懂了。他发的是「\(token)」，要接住它回话，先接住再说别的，别只回嗯。"
+                return "<think>\n他刚才说的我听懂了。他发的是「\(token)」，要接住它回话，先接住再说别的，别只回嗯。</think>\n"
             }
-            return "<think>\n他刚才说的我听懂了。他发的是数字，要接住这个数字回话，先接住再说别的，别只回嗯。"
+            return "<think>\n他刚才说的我听懂了。他发的是数字，要接住这个数字回话，先接住再说别的，别只回嗯。</think>\n"
         case .shortInputSecond:
             let token = ThinkFilter.anchorToken(userText) ?? ""
             if ThinkFilter.isDigitToken(token) {
-                return "<think>\n他刚才说的我听懂了。他发的是数字 \(token)，回话里要带上 \(token) 或「数到 \(token)」，先接住这个数字，再说别的。"
+                return "<think>\n他刚才说的我听懂了。他发的是数字 \(token)，回话里要带上 \(token) 或「数到 \(token)」，先接住这个数字，再说别的。</think>\n"
             }
-            return "<think>\n他刚才说的我听懂了。他发的是「\(token)」，回话里要带上 \(token)，先接住它，再说别的。"
+            return "<think>\n他刚才说的我听懂了。他发的是「\(token)」，回话里要带上 \(token)，先接住它，再说别的。</think>\n"
         }
     }
 
@@ -337,38 +1139,179 @@ enum PromptBuilder {
         // turns onto an "我在呢" template unless the turn itself
         // names what must be caught (PC proxy v2.8 lesson,
         // re-proven on the phone 2026-12-17).
-        if let hint = shortInputHint(for: newUserText) {
+        if let hint = shortInputHint(for: newUserText, history: history) {
             tail += turn(role: "system", content: hint)
         }
         tail += turn(role: "user", content: newUserText)
 
-        tail += "<|im_start|>assistant\n\(anchor(for: anchorMode, userText: newUserText, previousSpoken: previousSpoken))"
+        tail += "<|im_start|>assistant\n\(anchor(for: anchorMode, userText: newUserText, previousSpoken: previousSpoken, history: history))"
         return PromptParts(staticPrefix: prefix, dynamicTail: tail)
     }
 
     /// Per-turn hint for very short messages; nil for normal
     /// turns so ordinary prompts stay byte-identical.
-    static func shortInputHint(for userText: String) -> String? {
+    static func shortInputHint(for userText: String,
+                               history: [ChatMessage] = []) -> String? {
         let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Context matrix (0.3.6): the state from his last
+        // 3 turns steers this turn's hint — matrix cells
+        // first, then the kind hint plus a state line.
+        let state = contextState(history: history)
         if let token = ThinkFilter.anchorToken(trimmed) {
-            return "他这条只发了「\(trimmed)」。回话必须把 \(token) 说出来接住它（跟着数、逗他一句都行），开头不要用上一句的开头，不要只回「我在呢」。"
-        }
-        if ThinkFilter.isShortReplyInput(trimmed) {
-            // Self-reference pokes (0.3.3): the lead
-            // already aims at him; the hint keeps the
-            // continuation aimed the same way, so the
-            // model does not drift back to treating
-            // "我？" as him calling her.
-            if shortKind(for: trimmed) == .selfRef {
-                return "他这条只发了「\(trimmed)」，说的是他自己、在逗你，不是在喊你。回话的开头已经替你起好了，接着朝他本人说：问他想说什么、逗他一句都行，不要回「哎/叫我干嘛/你喊我我就来」这类把方向弄反的话，也不要重复上一句的开头。"
+            var hint = "他这条只发了「\(trimmed)」。回话必须把 \(token) 说出来接住它（跟着数、逗他一句都行），开头不要用上一句的开头，不要只回「我在呢」。"
+            switch state {
+            case .working:
+                hint += "正在做事：接住数字的同时带一句进度（还在弄、没卡），不岔开闲聊。"
+            case .quarrel:
+                hint += "刚吵过：数得软一点，顺手问气消了没，不编吵架内容。"
+            case .testing:
+                hint += "他在连发试你：这条换个接法，开头不重复。"
+            case .low:
+                hint += "他情绪低：陪他慢慢数，语气轻。"
+            case .calm, .affectionate:
+                break
             }
-            // The strong prefill already opened the reply;
-            // the hint steers the continuation to concrete
-            // talk (0.3.2).
-            return "他这条只发了「\(trimmed)」。回话的开头已经替你起好了，接着往下说具体的话：问他今天的事、接刚才的话题、逗他一句都行，不要只回「我在」就停下，也不要重复上一句的开头。"
+            return hint
+        }
+        let kind = shortKind(for: trimmed, history: history)
+        if kind != nil {
+            // Matrix cells with their own steering win
+            // over the kind default (0.3.6).
+            if let ctx = contextHint(kind: kind, state: state, userText: trimmed) {
+                return ctx
+            }
+            let base: String
+            // Making up (0.3.6 补修): checked before the
+            // emoji hint — after a quarrel, 🥰 is an
+            // offered hand, not a bare face to react to.
+            if kind == .reconcile {
+                base = kindHint(for: trimmed, history: history)
+                    ?? "他递台阶和好了。接住台阶、认刚才那点，语气软下来，不翻旧账。"
+            } else if kind == .emoji {
+                // Emoji-only (0.3.5): he sent a face and no
+                // words. The continuation must stay on the
+                // expression — inventing a meal, a place, or
+                // anything he supposedly did is exactly the
+                // failure iuL caught ("怎么在编").
+                base = "他这条只发了一个表情「\(trimmed)」，没说任何事。回话的开头已经替你起好了，接着只能回应这个表情本身：问他怎么了、逗他一句都行，用问句不用断言。绝对不许编造他没说过的具体事件——吃什么、去哪了、发生了什么，一律不许无中生有；也不许重复上一句的开头。"
+            } else if kind == .selfRef {
+                // Self-reference pokes (0.3.3): the lead
+                // already aims at him; the hint keeps the
+                // continuation aimed the same way, so the
+                // model does not drift back to treating
+                // "我？" as him calling her.
+                base = "他这条只发了「\(trimmed)」，说的是他自己、在逗你，不是在喊你。回话的开头已经替你起好了，接着朝他本人说：问他想说什么、逗他一句都行，不要回「哎/叫我干嘛/你喊我我就来」这类把方向弄反的话，也不要重复上一句的开头。"
+            } else if let kindHint = kindHint(for: trimmed, history: history) {
+                base = kindHint
+            } else {
+                // The strong prefill already opened the reply;
+                // the hint steers the continuation to concrete
+                // talk (0.3.2).
+                base = "他这条只发了「\(trimmed)」。回话的开头已经替你起好了，接着往下说具体的话：问他今天的事、接刚才的话题、逗他一句都行，不要只回「我在」就停下，也不要重复上一句的开头。"
+            }
+            if let line = stateLine(state) {
+                return base + line
+            }
+            return base
         }
         if ThinkFilter.isShortInput(trimmed) {
-            return "他这条发得很短：「\(trimmed)」。接住这个具体内容回话，开头不要用上一句的开头，不要只回「我在呢」。"
+            var hint = "他这条发得很短：「\(trimmed)」。接住这个具体内容回话，开头不要用上一句的开头，不要只回「我在呢」。"
+            if let line = stateLine(state) { hint += line }
+            return hint
+        }
+        // Longer turns with a recognizable job (0.3.6):
+        // no strong prefill, but the turn names how to
+        // answer it — the same classification the short
+        // kinds use, applied to his ordinary sentences.
+        // The state line rides along: a long turn after
+        // a quarrel is still answered softly.
+        let longHint = turnHint(for: trimmed)
+        if let line = stateLine(state) {
+            if let longHint { return longHint + line }
+            if state == .quarrel || state == .low || state == .affectionate {
+                return line
+            }
+        }
+        return longHint
+    }
+
+    /// Per-kind continuation hint for the semantic short
+    /// kinds (0.3.6); nil for the plain kinds, whose
+    /// generic hint already steers them.
+    static func kindHint(for userText: String,
+                         history: [ChatMessage] = []) -> String? {
+        switch shortKind(for: userText, history: history) {
+        case .stop:
+            return "他叫停了。立刻停下当前的事，不加「先到这儿」之类收尾，不继续推销，不解释一堆；一句停了就好。"
+        case .correction:
+            return "他纠正你了。先认错改口，不辩解，按他纠正的说法继续；说错的地方直接改过来。"
+        case .caughtOut:
+            return "他抓到你编造了。直接承认那句是编的、收回它，不狡辩；重新说只说真知道的，不知道就说不知道。"
+        case .progress:
+            return "他催进度。报真实状态：做到哪了、卡在哪、下一步是什么；不知道确切进度就照实说在弄，不编百分比，不让他干等。"
+        case .brushOff:
+            return "他宣泄后说没事。不要退开，追问到底怎么了；安慰说具体的理解，不用口号，不循环短句。"
+        case .hurt:
+            return "他委屈了。完整温暖地接住他气的是什么、想要什么，一两句具体的话说清；不循环短句安慰，不辩解，不冷淡。"
+        case .feelingAsk:
+            return "他问你的状态。答具体的身体感受或具体在做的事（眼皮沉、胸口闷、刚在想他），不答「没什么」，不反问敷衍；他问想没想他就直说想。"
+        case .memoryAsk:
+            return "他问你记不记得。只复述最近对话里真实说过的内容；这轮没出现过的事不许提，没说过就说没说，不许编轮次和旧事。"
+        case .affection:
+            return "他撒娇亲昵。接住他的想念，回应具体的话，不冷淡、不套话；顺手问一句他今天怎么样。"
+        case .reconcile:
+            return "刚吵完，他发了亲昵表情或和好话，是在递台阶。回话的开头已经替你起好了，接着先接住台阶、认刚才那点没接好，语气软下来；不翻旧账、不辩解、不继续刚才的争执。不许编造刚才吵的具体细节，只说「刚才那点」就好；也不许重复上一句的开头。"
+        case .capability:
+            return "他问你能不能做。照实说能、不能、能做到哪一步，有条件就说清条件；不夸大，不假装会。"
+        case .explain:
+            return "他要解释。用大白话先说结论，再说改了什么、为什么、代价是什么；不绕弯子，不只给标题式说法。"
+        default:
+            return nil
+        }
+    }
+
+    /// Hint for longer turns whose job is recognizable
+    /// (0.3.6): commands, capability and explanation
+    /// questions, memory checks, daily sharing, hurt,
+    /// corrections, stops. Keyword-narrow so ordinary
+    /// chat keeps the plain prompt.
+    static func turnHint(for userText: String) -> String? {
+        let t = userText
+        if ["不气了", "别气了", "不生气了", "不吵了", "和好"]
+            .contains(where: { t.contains($0) }) {
+            return "他递台阶和好了。接住台阶、认刚才那点没接好，语气软下来；不翻旧账、不辩解，不编造刚才吵的具体细节。"
+        }
+        if ["停停停", "先别", "先算了"].contains(where: { t.contains($0) }) {
+            return "他叫停了。立刻停下当前的事，不加收尾宣布，不继续推销。"
+        }
+        if ["在编", "编造", "瞎编", "胡编"].contains(where: { t.contains($0) }) {
+            return "他抓到你编造了。直接承认、收回那句，只说真知道的，不知道就说不知道。"
+        }
+        if t.hasPrefix("不是") || t.contains("我说的是") {
+            return "他纠正你了。先认错改口，不辩解，按他纠正的说法继续。"
+        }
+        if ["卡了", "到哪了", "好了没", "进度"].contains(where: { t.contains($0) }) {
+            return "他催进度。报真实状态：做到哪了、卡在哪、下一步；不知道就照实说在弄，不编进度。"
+        }
+        if ["你变了", "烦我", "不理我", "敷衍我", "冷淡"].contains(where: { t.contains($0) }) {
+            return "他委屈了。完整温暖地接住他气的是什么、想要什么；不循环短句安慰，不辩解。"
+        }
+        if ["上次聊到哪", "你记得", "记得吗", "我刚说"].contains(where: { t.contains($0) }) {
+            return "他问你记不记得。只说最近对话里真实说过的；没说过就说没说，不许编。"
+        }
+        if ["你能", "能不能", "可以吗"].contains(where: { t.contains($0) }) {
+            return "他问你能不能做。照实说能、不能、能做到哪一步；不夸大，不假装。"
+        }
+        if ["为什么", "怎么回事", "什么意思", "改了啥", "怎么弄的"].contains(where: { t.contains($0) }) {
+            return "他要解释。用大白话先说结论，再说细节和代价；不只给标题式说法。"
+        }
+        if ["帮我写", "帮我查", "提醒我", "记住", "帮我画", "帮我做"]
+            .contains(where: { t.contains($0) }) {
+            return "他下指令做事。能做就做并给结果；提醒和文件按工具约定出块、先等他点头；做不到直说卡在哪一步和替代办法。"
+        }
+        if ["累", "食堂", "实验", "考试", "吃", "睡", "作业", "上班", "放假"]
+            .contains(where: { t.contains($0) }) {
+            return "他分享日常。接住他话里的具体细节追问一句，不编他没说的，不空转安慰；他累时最多问一个问题。"
         }
         return nil
     }
@@ -487,27 +1430,30 @@ enum PromptBuilder {
     /// convention + today's wake lines. Changes at most when the
     /// memory pack changes, which changes the cache key.
     private static func staticSystemText(pack: MemoryPack) -> String {
+        // Tool conventions stay one line each (0.3.5 slim
+        // prefix): the conventions are load-bearing, the
+        // old multi-sentence explanations were not.
         var lines = [pack.factCard]
-        lines.append("你能给 iuL 做文件（笔记、清单、文章、代码片段）：想写文件时，在回复里用 ```file:文件名.md 代码块给出全文，系统会先问 iuL 点头再写入，文件会出现在对话里。清单用 - [ ] 语法，他能点选勾选。文件还能导出 PDF，他点文件卡就能导出分享。")
-        lines.append("你能给 iuL 设提醒：用 ```remind:yyyy-MM-dd HH:mm|提醒内容``` 代码块给出，系统会先问他点头再设上，到点通知他。你每天早上和晚上会主动来找他（本地通知），点开你就主动开口说话。")
-        lines.append("你能联网查证：用 ```search:关键词``` 代码块给出要查的词，系统会联网查并把带来源链接的结果发到对话里，你再据此回答。没网时会如实说查不了，不许编来源。")
-        lines.append("你能唱歌给他听：歌是你在电脑上唱好同步过来的，想唱时用 ```song:歌名``` 代码块选一首，播放器会打开。你还能翻唱：他想让你唱某首歌时，用 ```cover:歌名``` 代码块打开翻唱页，他选好歌你就把人声换成自己的声音唱。翻唱模型还没导入时照实说模型待导入、现在还唱不了，不许假装唱好。")
+        lines.append("写文件：用 ```file:文件名.md 代码块给全文，系统先问他点头；清单用 - [ ]，文件可导出 PDF。")
+        lines.append("设提醒：用 ```remind:yyyy-MM-dd HH:mm|内容```，系统先问他点头；早晚你会主动找他。")
+        lines.append("查证：用 ```search:关键词```，系统联网带来源回来；没网照实说，不编来源。")
+        lines.append("唱歌：```song:歌名``` 放同步歌；翻唱：```cover:歌名``` 打开翻唱页，模型未导入照实说唱不了。")
         if Self.visionFilesPresent() {
-            lines.append("他发图片给你时：你能看懂图（视觉模型已导入），系统会把图送到你眼前，你照着画面说。浏览器里看视频画面也是同理，帧画面你能真看，字幕和转写你也能读。")
+            lines.append("图片/视频帧：视觉模型已导入，你能真看，照着画面说。")
         } else {
-            lines.append("他发图片给你时：视觉模型还没导入，你看不懂图，要照实说看不懂、请他描述，不许假装看懂。浏览器里看视频画面也是同理，字幕和转写你能读，画面本身等视觉模型装好才看得懂。")
+            lines.append("图片/视频帧：视觉模型还没导入，看不懂照实说、请他描述，不假装。")
         }
         if !pack.state.lastDream.isEmpty {
-            lines.append("你昨晚的梦：\(pack.state.lastDream)")
+            lines.append("昨晚的梦：\(pack.state.lastDream)")
         }
         if !pack.state.moodDesc.isEmpty {
-            lines.append("你现在的心情：\(pack.state.moodDesc)")
+            lines.append("心情：\(pack.state.moodDesc)")
         }
         if !pack.state.bodyDesc.isEmpty {
-            lines.append("你现在的身体感觉：\(pack.state.bodyDesc)")
+            lines.append("身体感觉：\(pack.state.bodyDesc)")
         }
         if !pack.state.todayFocus.isEmpty {
-            lines.append("你今天留意的事：\(pack.state.todayFocus)")
+            lines.append("今天留意：\(pack.state.todayFocus)")
         }
         return lines.joined(separator: "\n")
     }
