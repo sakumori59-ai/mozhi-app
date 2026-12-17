@@ -32,6 +32,7 @@ struct SettingsView: View {
     @StateObject private var songLibrary = SongLibrary.shared
     @State private var importError: String?
     @AppStorage(SpeedTier.defaultsKey) private var speedTierRaw = SpeedTier.fast.rawValue
+    @AppStorage("chat.structuredThink") private var structuredThink = true
     @State private var lastMetrics: SpeedMetrics?
     @State private var benchmark: SpeedBenchmark?
     @StateObject private var moodService = MoodService.shared
@@ -112,6 +113,7 @@ struct SettingsView: View {
             learnSection
             modelSection
             speedTierSection
+            thinkSection
             metricsSection
             moodSection
             voiceSection
@@ -274,6 +276,15 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
             Text("快：优先用 Q4 模型，陪刷气泡反应上限 60 token。均衡：用当前选的模型，气泡上限 120 token。真机实测（2026-12-17）：Q6 生成约 9.4 tok/s、Q4 约快三成，这是手机芯片的档位；首字按第一个看得见的字计时（0.3.5 起普通轮不再先想一段才开口），主要看下面的缓存后首字。聊天回复两档都是完整预算。打开 app 时她会先把模型和前缀缓存预热好，第一句不用等冷启动。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var thinkSection: some View {
+        Section("先想再说") {
+            Toggle("回话前先过清单", isOn: $structuredThink)
+            Text("开：她回话前先在心里过一遍清单——你这句是哪类、前面聊到哪、她上一句说了什么、这句要接住哪个点——想完再开口，回完还会核对有没有接住那个点。清单是代码照分类定好的，她只补接点那一格，不会瞎想也不会漏出来；代价是每句多等约一秒。关：直接开口，就是 0.3.9 的样子。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
