@@ -417,7 +417,7 @@ final class VoicePackService: ObservableObject {
         ]), var semantic = out["semantic_ids"]?.ints else {
             return nil
         }
-        if let length = out["semantic_length"]?.ints.first, length > 0,
+        if let length = out["semantic_length"]?.ints?.first, length > 0,
            Int(length) < semantic.count {
             semantic = Array(semantic.prefix(Int(length)))
         }
@@ -453,7 +453,7 @@ final class VoicePackService: ObservableObject {
             }
             guard let out = try? runner.run(modelFile: manifest.models.t2s,
                                             inputs: inputs),
-                  let token = out["next_token"]?.ints.first else {
+                  let token = out["next_token"]?.ints?.first else {
                 return nil
             }
             for (inName, outName) in zip(stateInNames, stateOutNames) {
@@ -752,7 +752,7 @@ final class CoreMLVoiceRunner: VoiceModelRunner {
             for (index, value) in values.enumerated() { pointer[index] = value }
             return MLFeatureValue(multiArray: array)
         case .bool(let value):
-            return MLFeatureValue(bool: value)
+            return MLFeatureValue(int64: value ? 1 : 0)
         }
     }
 
