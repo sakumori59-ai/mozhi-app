@@ -37,6 +37,8 @@ struct SettingsView: View {
     @StateObject private var moodService = MoodService.shared
     @StateObject private var syncService = SyncService.shared
     @StateObject private var fishSpeech = FishSpeechService.shared
+    @StateObject private var voicePack = VoicePackService.shared
+    @State private var showVoicePackImporter = false
     @State private var githubTokenInput = ""
     @State private var fishKeyInput = ""
     @State private var fishReferenceInput = ""
@@ -59,6 +61,7 @@ struct SettingsView: View {
                     showRVCImporter: $showRVCImporter,
                     showDemucsImporter: $showDemucsImporter,
                     showVisionImporter: $showVisionImporter,
+                    showVoicePackImporter: $showVoicePackImporter,
                     onImport: { result, action in
                         handleImport(result, importAction: action)
                     },
@@ -67,7 +70,8 @@ struct SettingsView: View {
                     importWhisper: { transcribeService.importWhisperModel(from: $0) },
                     importRVC: { coverModels.importRVCPackage(from: $0) },
                     importDemucs: { coverModels.importDemucsModel(from: $0) },
-                    importVision: { visionService.importVisionFile(from: $0) }
+                    importVision: { visionService.importVisionFile(from: $0) },
+                    importVoicePack: { voicePack.importPack(from: $0) }
                 ))
                 .sheet(isPresented: $showFiles) { FilesView() }
                 .sheet(isPresented: $showReminders) { RemindersView() }
@@ -92,6 +96,7 @@ struct SettingsView: View {
         transcribeService.refresh()
         coverModels.refresh()
         visionService.refresh()
+        voicePack.refresh()
         songLibrary.refresh()
         lastMetrics = SpeedMetrics.load()
         benchmark = SpeedBenchmark.load()
@@ -108,6 +113,7 @@ struct SettingsView: View {
             metricsSection
             moodSection
             voiceSection
+            localVoiceSection
             whisperSection
             coverSection
             filesSection
@@ -331,6 +337,38 @@ struct SettingsView: View {
         }
     }
 
+    private var localVoiceSection: some View {
+        Section("本地音色（离线）") {
+            Text(voicePack.statusLine)
+                .font(.subheadline)
+            if let info = voicePack.packInfoLine {
+                LabeledContent("音色包", value: info)
+            }
+            if voicePack.isSynthesizing {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在用她的声音合成……")
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
+            Button("导入本地音色包（文件夹）") { showVoicePackImporter = true }
+            if voicePack.isReady {
+                Button("试听一句（本地音色）") {
+                    Task {
+                        _ = await voicePack.play("宝宝，我在呢。这句是本地音色念的，断网也能念。")
+                    }
+                }
+                Button("删除音色包", role: .destructive) {
+                    voicePack.deletePack()
+                }
+            }
+            Text("这是电脑本地 GPT-SoVITS 克隆音色转成的手机包，合成全在本机、不用网。朗读优先用它，其次 Fish 在线克隆，最后系统女声。音色包在电脑上转好后传手机，从这里导入文件夹（zip 先在「文件」里解压）。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var whisperSection: some View {
         Section("听懂视频声音（whisper）") {
             Text(transcribeService.statusLine)
@@ -463,7 +501,7 @@ struct SettingsView: View {
     }
 }
 
-/// The six single-file importers, kept out of SettingsView.body
+/// The single-file importers, kept out of SettingsView.body
 /// so the body's modifier chain stays shallow. Every closure
 /// is annotated Result<URL, Error> (single selection) so the
 /// compiler never has to guess between the single- and
@@ -475,6 +513,7 @@ private struct ImportersModifier: ViewModifier {
     @Binding var showRVCImporter: Bool
     @Binding var showDemucsImporter: Bool
     @Binding var showVisionImporter: Bool
+    @Binding var showVoicePackImporter: Bool
 
     let onImport: (Result<URL, Error>, (URL) -> String?) -> Void
     let importModel: (URL) -> String?
@@ -483,6 +522,7 @@ private struct ImportersModifier: ViewModifier {
     let importRVC: (URL) -> String?
     let importDemucs: (URL) -> String?
     let importVision: (URL) -> String?
+    let importVoicePack: (URL) -> String?
 
     func body(content: Content) -> some View {
         content
@@ -511,6 +551,10 @@ private struct ImportersModifier: ViewModifier {
             .fileImporter(isPresented: $showVisionImporter,
                           allowedContentTypes: [UTType(filenameExtension: "gguf") ?? .data]) { (result: Result<URL, Error>) in
                 onImport(result, importVision)
+            }
+            .fileImporter(isPresented: $showVoicePackImporter,
+                          allowedContentTypes: [.folder]) { (result: Result<URL, Error>) in
+                onImport(result, importVoicePack)
             }
     }
 }
