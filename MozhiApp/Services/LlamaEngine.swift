@@ -139,6 +139,29 @@ struct GenerationParams {
         return copy
     }
 
+    /// Non-anchor short inputs (0.3.2): the strong prefill
+    /// opens with a contentful lead and the model
+    /// continues with concrete talk, so the budget is a
+    /// little larger than the anchor turns' 160 — 200
+    /// tokens leaves room for a real follow-up sentence
+    /// or two without paying the full 448. The single
+    /// retry runs hotter with a fresh seed and the next
+    /// rotated lead.
+    func shortReplyFirst() -> GenerationParams {
+        var copy = self
+        copy.maxTokens = 200
+        return copy
+    }
+
+    func shortReplyRetry() -> GenerationParams {
+        var copy = self
+        copy.temperature = 0.9
+        copy.repeatPenalty = 1.15
+        copy.maxTokens = 200
+        copy.seed = UInt32.random(in: 1...UInt32.max)
+        return copy
+    }
+
     /// Dedupe retry (PC proxy v2.7): temp 0.9, repeat penalty
     /// 1.15, fresh seed — force a different opening.
     func dedupeRetry() -> GenerationParams {

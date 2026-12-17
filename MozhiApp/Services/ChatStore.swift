@@ -203,11 +203,42 @@ final class ChatStore: ObservableObject {
         let engine = await resolveEngine()
         let history = Array(messages.dropLast())  // exclude the message just sent
         let previousSpoken = history.last(where: { $0.role == .mozhi })?.text ?? ""
-        // Short anchor inputs are checked after generation and
-        // before display (PC proxy v2.9 order): their replies
-        // are short, so the stream is buffered for the turn
-        // and only the checked final text is shown.
-        let bufferStream = ThinkFilter.anchorToken(userText) != nil
+        // Short turns — anchor inputs (0.3.1) and non-anchor
+        // short inputs like "我？"/"嗯"/"在吗" (0.3.2) —
+        // are checked after generation and before display
+        // (PC proxy v2.9 order): their replies are short,
+        // so the stream is buffered for the turn and only
+        // the checked final text is shown.
+        let isAnchorTurn = ThinkFilter.anchorToken(userText) != nil
+        let isShortReplyTurn = !isAnchorTurn
+            && ThinkFilter.isShortReplyInput(userText)
+        let isShortTurn = isAnchorTurn || isShortReplyTurn
+        let bufferStream = isShortTurn
+        // Lead rotation advances every turn, so consecutive
+        // identical short inputs ("我？" three times)
+        // rotate through distinct openings instead of
+        // alternating between two.
+        let turnOffset = history.filter { $0.role == .mozhi }.count
+
+        func strongMode(offset: Int) -> PromptBuilder.AnchorMode {
+            isAnchorTurn ? .shortInputStrong(offset)
+                         : .shortReplyStrong(offset)
+        }
+        func strongFirstParams() -> GenerationParams {
+            isAnchorTurn ? GenerationParams().shortInputFirst()
+                         : GenerationParams().shortReplyFirst()
+        }
+        func strongRetryParams() -> GenerationParams {
+            isAnchorTurn ? GenerationParams().shortInputRetry()
+                         : GenerationParams().shortReplyRetry()
+        }
+        func deterministicFallback(spoken body: String, offset: Int) -> String {
+            isAnchorTurn
+                ? ThinkFilter.shortInputFallback(userText: userText, spoken: body)
+                : PromptBuilder.shortReplyFallback(userText: userText,
+                                                   previousSpoken: previousSpoken,
+                                                   offset: offset)
+        }
 
         func generateOnce(anchorMode: PromptBuilder.AnchorMode,
                           params: GenerationParams) async throws -> ThinkFilter.Result {
@@ -216,8 +247,9 @@ final class ChatStore: ObservableObject {
                                                  newUserText: userText,
                                                  anchorMode: anchorMode,
                                                  moodLine: MoodService.shared.promptLine,
+                                                 journalLine: SyncService.shared.recentJournalText(),
                                                  previousSpoken: previousSpoken)
-            // Strong short-input prefill: the lead lives in
+            // Strong short-turn prefill: the lead lives in
             // the prompt, so prepend it to the raw output
             // before filtering (the generation only carries
             // the continuation).
@@ -226,6 +258,10 @@ final class ChatStore: ObservableObject {
                 lead = PromptBuilder.spokenLead(userText: userText,
                                                 previousSpoken: previousSpoken,
                                                 offset: offset)
+            } else if case .shortReplyStrong(let offset) = anchorMode {
+                lead = PromptBuilder.shortReplyLead(userText: userText,
+                                                    previousSpoken: previousSpoken,
+                                                    offset: offset)
             }
             var raw = lead
             for try await chunk in engine.generate(parts: parts, params: params) {
@@ -244,18 +280,17 @@ final class ChatStore: ObservableObject {
 
         var spoken = ""
         do {
-            // Short anchor inputs start with the strong
-            // prefill (0.3.1): think pre-closed, catching
-            // lead prefilled, 160-token budget — the first
-            // attempt catches by construction, so the old
-            // two-retry ladder (the main source of short-
-            // turn slowness) is gone. Normal turns keep the
-            // full budget and stream; after warmup their
-            // first token only pays the tail prefill.
-            let isAnchorTurn = ThinkFilter.anchorToken(userText) != nil
-            var result = isAnchorTurn
-                ? try await generateOnce(anchorMode: .shortInputStrong(0),
-                                         params: GenerationParams().shortInputFirst())
+            // Short turns start with the strong prefill:
+            // think pre-closed, catching/contentful lead
+            // prefilled (anchor 160 tokens, short-reply
+            // 200) — the first attempt lands by
+            // construction, so no retry ladder is paid.
+            // Normal turns keep the full budget and stream;
+            // after warmup their first token only pays the
+            // tail prefill.
+            var result = isShortTurn
+                ? try await generateOnce(anchorMode: strongMode(offset: turnOffset),
+                                         params: strongFirstParams())
                 : try await generateOnce(anchorMode: .standard,
                                          params: GenerationParams())
             // Generic failures (leak / empty): one retry
@@ -263,45 +298,53 @@ final class ChatStore: ObservableObject {
             // never a second paid generation (0.3.1).
             if result.failure == .generic {
                 result = try await generateOnce(
-                    anchorMode: isAnchorTurn ? .shortInputStrong(1) : .genericRetry(2),
-                    params: isAnchorTurn
-                        ? GenerationParams().shortInputRetry()
-                        : GenerationParams().escalated(level: 1))
+                    anchorMode: isShortTurn ? strongMode(offset: turnOffset + 1)
+                                            : .genericRetry(2),
+                    params: isShortTurn ? strongRetryParams()
+                                        : GenerationParams().escalated(level: 1))
             }
             if result.failure == .shortInput {
-                // One retry with a rotated lead, then the
-                // deterministic fallback over the best
-                // usable body seen.
+                // One retry with the next rotated lead,
+                // then the deterministic fallback over the
+                // best usable body seen (anchor: token-
+                // catching prefix; short-reply: contentful
+                // lead + concrete follow-up).
                 var fallbackSource = result.spoken
                 let retried = try await generateOnce(
-                    anchorMode: .shortInputStrong(1),
-                    params: GenerationParams().shortInputRetry())
+                    anchorMode: strongMode(offset: turnOffset + 1),
+                    params: strongRetryParams())
                 if retried.failure == .none {
                     spoken = retried.spoken
                 } else {
                     if !retried.spoken.isEmpty { fallbackSource = retried.spoken }
-                    spoken = ThinkFilter.shortInputFallback(userText: userText,
-                                                            spoken: fallbackSource)
+                    spoken = deterministicFallback(spoken: fallbackSource,
+                                                   offset: turnOffset + 2)
                 }
             } else if result.failure == .none {
                 spoken = result.spoken
             }
             if spoken.isEmpty {
-                spoken = bufferStream
-                    ? ThinkFilter.shortInputFallback(userText: userText, spoken: "")
+                spoken = isShortTurn
+                    ? deterministicFallback(spoken: "", offset: turnOffset + 2)
                     : ThinkFilter.fallback
             }
             // Cross-turn dedupe (proxy v2.7), after the
-            // short-input ladder: same 12-char opening as the
-            // previous reply gets one retry; the retry is
-            // adopted only when it opens differently and
-            // still passes every check.
+            // short-turn checks: same 12-char opening as
+            // the previous reply (or, on short turns, two
+            // thin templates in a row) gets one retry; the
+            // retry is adopted only when it opens
+            // differently and still passes every check.
+            // Short turns retry through the strong prefill
+            // with the next rotated lead, so the retry
+            // opens differently by construction.
             if ThinkFilter.dedupeFails(spoken: spoken,
                                        previousSpoken: previousSpoken,
                                        userText: userText) {
                 let retried = try await generateOnce(
-                    anchorMode: .dedupe,
-                    params: GenerationParams().dedupeRetry())
+                    anchorMode: isShortTurn ? strongMode(offset: turnOffset + 1)
+                                            : .dedupe,
+                    params: isShortTurn ? strongRetryParams()
+                                        : GenerationParams().dedupeRetry())
                 if retried.failure == .none,
                    !ThinkFilter.dedupeFails(spoken: retried.spoken,
                                             previousSpoken: previousSpoken,
@@ -315,7 +358,7 @@ final class ChatStore: ObservableObject {
             return
         }
         if Task.isCancelled { return }
-        await deliver(spoken)
+        await deliver(spoken, userText: userText)
         // Worth-remembering moments go to the sync journal;
         // the cloud 莫栀 adjudicates them into long-term
         // memory (the phone never edits it directly).
@@ -326,7 +369,7 @@ final class ChatStore: ObservableObject {
     /// confirmed creations, reminders into confirmed schedules,
     /// searches into cited results, songs into playback), then
     /// speaks the text part.
-    private func deliver(_ text: String) async {
+    private func deliver(_ text: String, userText: String = "") async {
         let (afterFiles, fileBlocks) = CreationTools.extractFileBlocks(from: text)
         let (afterReminders, reminderBlocks) =
             ReminderService.extractReminderBlocks(from: afterFiles)
@@ -358,6 +401,22 @@ final class ChatStore: ObservableObject {
                                    text: "提醒设上了：\(reminder.fireDate.formatted(date: .abbreviated, time: .shortened))「\(reminder.text)」"))
             } else {
                 append(ChatMessage(role: .system, text: "提醒「\(block.text)」没设上（你没点头）。"))
+            }
+        }
+        // Deterministic reminder shortcut (0.3.1): when he
+        // asked for a reminder in plain words and her reply
+        // carried no remind block (the 4B often misses the
+        // exact format), parse his words directly so the
+        // execution does not depend on block formatting.
+        // Still goes through his confirmation, same as hers.
+        if reminderBlocks.isEmpty,
+           let shortcut = ReminderService.parseShortcut(userText) {
+            if let reminder = await reminderService.requestReminder(
+                text: shortcut.text, fireDate: shortcut.fireDate) {
+                append(ChatMessage(role: .mozhi,
+                                   text: "提醒设上了：\(reminder.fireDate.formatted(date: .abbreviated, time: .shortened))「\(reminder.text)」"))
+            } else {
+                append(ChatMessage(role: .system, text: "提醒「\(shortcut.text)」没设上（你没点头）。"))
             }
         }
         for query in searchQueries {

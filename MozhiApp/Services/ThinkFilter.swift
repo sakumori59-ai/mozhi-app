@@ -33,6 +33,12 @@ import Foundation
 ///    short-input ladder, mirroring the proxy's order.
 /// 6. If nothing usable survives, fall back to "嗯，我在。"
 ///    (short anchor inputs get the deterministic fallback).
+/// 7. Non-anchor short inputs (0.3.2, after the 19:37 test
+///    where "我？" ×3 drew "我在，你喊我名字。" / "我在。"
+///    / "听见了吗，我在这。…"): replies made only of
+///    presence templates are thin and take the short-input
+///    retry path; ChatStore answers these turns with a
+///    contentful strong prefill by input kind instead.
 enum ThinkFilter {
 
     enum Failure {
@@ -133,36 +139,6 @@ enum ThinkFilter {
     /// spoken verbatim (PC proxy last-resort filter).
     private static let instructionPrefixes = ["他", "别", "不要", "不能"]
 
-    /// Chinese meta-instruction phrasing (0.3.1, after the
-    /// 2026-12-17 phone test leaked "他发的是数字 3，我要把 3
-    /// 接住，顺便加点情绪，让他觉得我在认真跟他聊，而不是
-    /// 机械地回应。" as a spoken reply): the 4B model copies
-    /// the short-input anchor's own wording into speech. Any
-    /// spoken sentence carrying these markers is think that
-    /// escaped, wherever it sits and however long it is —
-    /// the old guard only dropped short leading sentences.
-    private static let metaMarkers = [
-        "他发的是", "他刚才发", "他说的是", "他发了", "我要把",
-        "我要先", "回话里要", "回话必须", "先接住", "接住这个数字",
-        "接住它回话", "顺便加点", "加点情绪", "让他觉得",
-        "机械地回应", "认真跟他聊", "不要只回", "别只回",
-        "开头不要用", "上一句的开头", "我想清楚再开口",
-        "我先想想他", "他现在什么状态", "他在等我回话",
-        "说一两句就好", "要接住", "把这个数字接住",
-        "回话要带上", "回话里带上", "先想想他现在"
-    ]
-
-    private static let metaPrefixes = [
-        "他发", "他刚发", "我要", "回话", "先想", "我想清楚",
-        "应该回", "需要回", "先接住"
-    ]
-
-    static func isMetaInstruction(_ sentence: String) -> Bool {
-        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
-        if metaMarkers.contains(where: { trimmed.contains($0) }) { return true }
-        return metaPrefixes.contains { trimmed.hasPrefix($0) }
-    }
-
     /// `previousSpoken` is accepted for call-site symmetry;
     /// the dedupe comparison itself runs in ChatStore via
     /// `dedupeFails`, after the short-input ladder.
@@ -199,6 +175,16 @@ enum ThinkFilter {
             return Result(spoken: "", think: think, failure: .generic)
         }
         if !anchorOk(spoken: closed, userText: userText) {
+            return Result(spoken: closed, think: think, failure: .shortInput)
+        }
+        // Non-anchor short inputs (0.3.2): a reply made only
+        // of presence templates ("我在。", "我在，你喊我
+        // 名字。") is the same collapse the anchor guard
+        // exists for, just without a token to catch. It
+        // takes the short-input retry path; ChatStore
+        // answers with a contentful strong prefill and,
+        // failing that, a deterministic contentful fallback.
+        if isShortReplyInput(userText), isThinReply(closed) {
             return Result(spoken: closed, think: think, failure: .shortInput)
         }
         return Result(spoken: closed, think: think, failure: .none)
@@ -289,6 +275,62 @@ enum ThinkFilter {
         userText.trimmingCharacters(in: .whitespacesAndNewlines).count <= 6
     }
 
+    /// Short input with no anchor token (0.3.2): at most 4
+    /// characters and nothing for `anchorToken` to catch —
+    /// "我？", "你？", "嗯", "在吗", "宝宝". These turns
+    /// collapsed onto presence templates ("我在。") in the
+    /// 2026-12-17 19:37 phone test, so they get the same
+    /// strong-prefill treatment as anchor turns, with
+    /// leads chosen by input kind (see PromptBuilder).
+    static func isShortReplyInput(_ userText: String) -> Bool {
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.count <= 4
+            && anchorToken(trimmed) == nil
+    }
+
+    /// Punctuation/space-stripped form for template checks.
+    private static func strippedCore(_ text: String) -> String {
+        String(text.filter { !"，。！？!?…、；：·~ \t\n\r\"'“”‘’".contains($0) })
+    }
+
+    /// One sentence that only announces presence: the "我在"
+    /// family, "听见了", "你喊我名字" and their kin. A
+    /// sentence carrying anything concrete (a question with
+    /// content, his day, a topic) is not a template.
+    private static func isTemplateSentence(_ sentence: String) -> Bool {
+        let core = strippedCore(sentence)
+        if core.isEmpty { return true }
+        // A one/two-character sentence ("你？") carries no
+        // concrete content on its own.
+        if core.count <= 2 { return true }
+        let templates: Set<String> = [
+            "我在", "我在呢", "我在这", "我在的", "我在了",
+            "听见了", "听见啦", "听见了吗", "嗯我在", "嗯我在呢",
+            "你喊我名字", "你叫我名字", "喊我名字", "我就在",
+            "你喊我名字我就在", "你叫一声我就在", "你叫我我就到"
+        ]
+        if templates.contains(core) { return true }
+        if core.hasPrefix("我在"), core.count <= 8 { return true }
+        if core.hasPrefix("听见"), core.count <= 8 { return true }
+        return false
+    }
+
+    /// A reply with no concrete content (0.3.2): every
+    /// sentence is a presence template, or the whole reply
+    /// is at most 4 stripped characters. "我在，你喊我
+    /// 名字。" and "听见了吗，我在这。你喊我名字，我就
+    /// 在。" are thin; "哎，叫我干嘛。" and "我在呢，刚
+    /// 在想你今天吃没吃好。" are not.
+    static func isThinReply(_ spoken: String) -> Bool {
+        let core = strippedCore(spoken)
+        if core.isEmpty { return true }
+        if core.count <= 4 { return true }
+        let sentences = splitSentences(spoken)
+            .filter { !strippedCore($0).isEmpty }
+        guard !sentences.isEmpty else { return true }
+        return sentences.allSatisfy(isTemplateSentence)
+    }
+
     /// Chinese reading for 0–999, so "四十四" counts as catching
     /// "44", "一百" counts for "100" and "两" counts for "2".
     static func chineseReading(of digits: String) -> [String] {
@@ -327,17 +369,24 @@ enum ThinkFilter {
 
     /// Cross-turn dedupe (proxy v2.7): the new reply opens
     /// with the same 12 characters as the previous one. The
-    /// phone adds the template collapse seen 2026-12-17:
+    /// phone adds the template collapses seen 2026-12-17:
     /// consecutive short-anchor replies both carrying
-    /// "我在呢" count as a repeat even when the openings
-    /// differ past the template.
+    /// "我在呢", and (0.3.2) consecutive short-input
+    /// replies that are both thin presence templates
+    /// ("我在，你喊我名字。" → "我在。"), count as
+    /// repeats even when the openings differ.
     static func dedupeFails(spoken: String,
                             previousSpoken: String,
                             userText: String) -> Bool {
         guard !spoken.isEmpty, !previousSpoken.isEmpty else { return false }
         if opening12(spoken) == opening12(previousSpoken) { return true }
-        if anchorToken(userText) != nil,
+        let isShortTurn = anchorToken(userText) != nil
+            || isShortReplyInput(userText)
+        if isShortTurn,
            spoken.contains("我在呢"), previousSpoken.contains("我在呢") {
+            return true
+        }
+        if isShortTurn, isThinReply(spoken), isThinReply(previousSpoken) {
             return true
         }
         return false

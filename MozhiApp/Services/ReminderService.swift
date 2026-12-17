@@ -377,4 +377,117 @@ final class ReminderService: NSObject, ObservableObject, ReminderTooling,
         }
         return candidate
     }
+
+    // MARK: - Deterministic shortcut (0.3.1)
+
+    /// Parses a plain-words reminder request from iuL himself
+    /// ("十分钟后提醒我吃药", "明天八点提醒我交作业",
+    /// "今晚九点半提醒我打电话") without depending on the
+    /// model emitting a ```remind:``` block. Returns nil
+    /// when no usable time is present; the caller still
+    /// routes through his confirmation.
+    static func parseShortcut(_ raw: String, now: Date = Date())
+        -> (text: String, fireDate: Date)? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.contains("提醒") else { return nil }
+        let calendar = Calendar.current
+
+        func content(stripping phrases: [String]) -> String {
+            var out = text
+            for phrase in phrases where !phrase.isEmpty {
+                out = out.replacingOccurrences(of: phrase, with: "")
+            }
+            out = out.replacingOccurrences(of: "提醒我", with: "")
+                .replacingOccurrences(of: "提醒一下我", with: "")
+                .replacingOccurrences(of: "提醒一下", with: "")
+                .replacingOccurrences(of: "提醒", with: "")
+            out = out.trimmingCharacters(in: CharacterSet(charactersIn: " ，,。：:、的"))
+            return out.isEmpty ? "你让我提醒的事" : String(out.prefix(60))
+        }
+
+        // Relative: X分钟后 / X小时后 / 半小时后
+        if text.contains("半小时后") {
+            return (content(stripping: ["半小时后"]),
+                    now.addingTimeInterval(30 * 60))
+        }
+        if let m = firstMatch(in: text, pattern: #"([0-9]+|[一二两三四五六七八九十]+)\s*(分钟|小时|个小时)后"#) {
+            guard let value = parseChineseNumber(m.groups[0]), value > 0 else { return nil }
+            let seconds = m.groups[1] == "分钟" ? value * 60 : value * 3600
+            return (content(stripping: [m.whole]), now.addingTimeInterval(TimeInterval(seconds)))
+        }
+
+        // Clock time with optional day / daypart words.
+        guard let m = firstMatch(in: text,
+            pattern: #"(明天|后天|今天|今晚|明早|明天早上|明天晚上)?\s*(凌晨|早上|上午|中午|下午|晚上|夜里)?\s*([0-9]{1,2}|[一二两三四五六七八九十]+)点(半|([0-9]{1,2})分?)?"#),
+              var hour = parseChineseNumber(m.groups[2]), (0...23).contains(hour)
+        else { return nil }
+        var minute = 0
+        if m.groups[3] == "半" { minute = 30 }
+        else if !m.groups[4].isEmpty { minute = Int(m.groups[4]) ?? 0 }
+        let dayWord = m.groups[0]
+        let partWord = m.groups[1]
+        if ["下午", "晚上", "夜里"].contains(partWord), hour < 12 { hour += 12 }
+        if dayWord == "今晚", hour < 12 { hour += 12 }
+        if partWord == "中午", hour < 12 { hour = 12 }
+        if partWord == "凌晨", hour == 12 { hour = 0 }
+        var dayOffset = 0
+        var explicitDay = false
+        if dayWord == "明天" || dayWord == "明早" || dayWord == "明天早上" || dayWord == "明天晚上" {
+            dayOffset = 1; explicitDay = true
+        } else if dayWord == "后天" {
+            dayOffset = 2; explicitDay = true
+        } else if dayWord == "今天" || dayWord == "今晚" {
+            explicitDay = true
+        }
+        guard let base = calendar.date(byAdding: .day, value: dayOffset, to: now),
+              var candidate = calendar.date(bySettingHour: hour, minute: minute,
+                                            second: 0, of: base)
+        else { return nil }
+        if candidate <= now {
+            if explicitDay { return nil }
+            candidate = calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
+        }
+        return (content(stripping: [m.whole, dayWord, partWord]), candidate)
+    }
+
+    private struct ShortcutMatch { var whole: String; var groups: [String] }
+
+    private static func firstMatch(in text: String, pattern: String) -> ShortcutMatch? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let nsText = text as NSString
+        guard let match = regex.firstMatch(in: text,
+                                           range: NSRange(location: 0, length: nsText.length))
+        else { return nil }
+        var groups: [String] = []
+        for i in 1..<match.numberOfRanges {
+            let range = match.range(at: i)
+            groups.append(range.location == NSNotFound ? "" : nsText.substring(with: range))
+        }
+        while groups.count < 5 { groups.append("") }
+        return ShortcutMatch(whole: nsText.substring(with: match.range), groups: groups)
+    }
+
+    /// Small Chinese numerals for shortcut times: 一..九,
+    /// 十, 十一..十九, 二十..九十九, 两 = 2.
+    private static func parseChineseNumber(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if let value = Int(trimmed) { return value }
+        let digits: [Character: Int] = ["一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                                        "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        let chars = Array(trimmed)
+        if chars.count == 1 {
+            if chars[0] == "十" { return 10 }
+            return digits[chars[0]]
+        }
+        if chars.count == 2 {
+            if chars[0] == "十", let ones = digits[chars[1]] { return 10 + ones }
+            if chars[1] == "十", let tens = digits[chars[0]] { return tens * 10 }
+            return nil
+        }
+        if chars.count == 3, chars[1] == "十",
+           let tens = digits[chars[0]], let ones = digits[chars[2]] {
+            return tens * 10 + ones
+        }
+        return nil
+    }
 }

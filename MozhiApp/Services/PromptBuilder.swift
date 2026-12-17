@@ -39,7 +39,140 @@ enum PromptBuilder {
         /// paid. The Int rotates the lead on the single
         /// allowed retry.
         case shortInputStrong(Int)
+        /// Strong prefill for short inputs with no anchor
+        /// token (0.3.2): think pre-closed, spoken reply
+        /// opens with a contentful lead chosen by input
+        /// kind (call / question / acknowledgement / other)
+        /// so the turn cannot collapse onto "我在。". The
+        /// Int is the turn offset: it advances every turn,
+        /// so consecutive identical short inputs ("我？"
+        /// three times) rotate through distinct openings,
+        /// and the lead additionally skips whatever opening
+        /// the previous reply used.
+        case shortReplyStrong(Int)
         case dedupe
+    }
+
+    /// What a non-anchor short input is doing, for lead
+    /// selection (0.3.2).
+    enum ShortKind {
+        /// Calling her / checking she is there: "宝宝",
+        /// "在吗", "我？", "你？".
+        case call
+        /// A real (if tiny) question: "真的？", "为什么".
+        case question
+        /// Bare acknowledgement: "嗯", "哦", "好".
+        case ack
+        /// Anything else short: "无聊", "困了", "想你".
+        case other
+    }
+
+    /// Classifies a short reply input; nil when the input
+    /// is not one (anchor turns keep their own path).
+    static func shortKind(for userText: String) -> ShortKind? {
+        guard ThinkFilter.isShortReplyInput(userText) else { return nil }
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let core = String(trimmed.filter {
+            !"，。！？!?…、；：·~ \t\n\r".contains($0)
+        })
+        // Acknowledgement particles first: "嗯？" is still
+        // an 嗯 wearing a question mark.
+        let ackCores: Set<String> = ["嗯", "哦", "啊", "嗯嗯", "哦哦",
+                                     "嗯啊", "唉", "哈", "好", "行"]
+        if ackCores.contains(core) { return .ack }
+        // Calls: her name, presence checks, pronoun pokes.
+        let callMarkers = ["宝宝", "在吗", "在不在", "莫栀", "喂", "哎", "栀子"]
+        if callMarkers.contains(where: { trimmed.contains($0) }) { return .call }
+        if core == "我" || core == "你" { return .call }
+        // Questions: punctuation or question words.
+        let questionMarkers = ["？", "?", "什么", "怎么", "为什么", "哪",
+                               "谁", "几", "真的", "是吗", "吗", "呢"]
+        if questionMarkers.contains(where: { trimmed.contains($0) }) {
+            return .question
+        }
+        return .other
+    }
+
+    /// Contentful spoken leads for non-anchor short inputs,
+    /// rotated by turn offset and skipping the previous
+    /// reply's opening, so consecutive short replies never
+    /// share an opening and never open thin. Question and
+    /// other leads include an echo of his own words ("真的
+    /// 啊，") — catching the concrete thing he said, the
+    /// way a person answers a two-character message.
+    static func shortReplyLead(userText: String,
+                               previousSpoken: String,
+                               offset: Int) -> String {
+        guard let kind = shortKind(for: userText) else { return "" }
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let core = String(trimmed.filter {
+            !"，。！？!?…、；：·~ \t\n\r".contains($0)
+        })
+        let leads: [String]
+        switch kind {
+        case .call:
+            leads = ["哎，叫我干嘛。", "喊我名字干嘛，想我了？",
+                     "听见啦，你喊我我就来。", "叫得这么急，有事找我？",
+                     "我在呢，刚在想你今天吃没吃好。", "哎，怎么啦宝宝。"]
+        case .question:
+            var set = ["嗯？你问这个干嘛。", "你先说说，你是怎么想的。",
+                       "这个问题问得好，我想想啊。", "你问我啊，那我可要认真答了。",
+                       "真的假的，你跟我细说说。"]
+            if !core.isEmpty { set.insert("\(core)啊，", at: 1) }
+            leads = set
+        case .ack:
+            leads = ["嗯得这么闷，是累了还是有心事？", "就一个嗯啊，今天过得不顺？",
+                     "嗯，我听着呢，你慢慢说。", "你这嗯有点敷衍我哦。",
+                     "嗯嗯，收到。跟我说说今天怎么了。"]
+        case .other:
+            var set = ["嗯，我懂你的意思。", "跟我说说，我听着呢。",
+                       "听见啦，你接着说，我陪着你。"]
+            if !core.isEmpty {
+                set.insert("\(core)啊，", at: 0)
+                set.append("\(core)？跟我说说。")
+            }
+            leads = set
+        }
+        let previousOpening = ThinkFilter.opening12(previousSpoken)
+        for i in 0..<leads.count {
+            let lead = leads[(offset + i) % leads.count]
+            if ThinkFilter.opening12(lead) != previousOpening {
+                return lead
+            }
+        }
+        return leads[offset % leads.count]
+    }
+
+    /// Deterministic contentful fallback for non-anchor
+    /// short inputs (0.3.2): a rotated lead plus one
+    /// concrete follow-up sentence, so even a double
+    /// generation failure answers with substance instead
+    /// of "嗯，我在。".
+    static func shortReplyFallback(userText: String,
+                                   previousSpoken: String,
+                                   offset: Int) -> String {
+        guard let kind = shortKind(for: userText) else {
+            return ThinkFilter.fallback
+        }
+        let lead = shortReplyLead(userText: userText,
+                                  previousSpoken: previousSpoken,
+                                  offset: offset)
+        let tail: String
+        switch kind {
+        case .call:
+            tail = "今天过得怎么样，跟我说说。"
+        case .question:
+            tail = "你把话说全，我认真陪你聊。"
+        case .ack:
+            tail = "有什么事慢慢跟我说，不急。"
+        case .other:
+            tail = "我陪你聊聊，你先说。"
+        }
+        var out = lead + tail
+        if let last = out.last, !"。！？!?…".contains(last) {
+            out += "。"
+        }
+        return String(out.prefix(200))
     }
 
     /// Spoken leads for the strong short-input prefill.
@@ -90,6 +223,16 @@ enum PromptBuilder {
                 + spokenLead(userText: userText,
                              previousSpoken: previousSpoken,
                              offset: offset)
+        case .shortReplyStrong(let offset):
+            // Same construction for non-anchor short
+            // inputs (0.3.2): the lead carries the content
+            // (a tease, a question back, an echo of his
+            // words); the model continues it with concrete
+            // talk instead of collapsing onto "我在。".
+            return "<think>\n他刚才说的我听懂了。</think>\n"
+                + shortReplyLead(userText: userText,
+                                 previousSpoken: previousSpoken,
+                                 offset: offset)
         case .shortInputFirst:
             if let token = ThinkFilter.anchorToken(userText),
                !ThinkFilter.isDigitToken(token) {
@@ -133,6 +276,7 @@ enum PromptBuilder {
                            newUserText: String,
                            anchorMode: AnchorMode = .standard,
                            moodLine: String = "",
+                           journalLine: String = "",
                            previousSpoken: String = "",
                            now: Date = Date()) -> PromptParts {
         var prefix = turn(role: "system", content: staticSystemText(pack: pack))
@@ -147,6 +291,12 @@ enum PromptBuilder {
         // survives mood changes.
         if !moodLine.isEmpty {
             tail += turn(role: "system", content: moodLine)
+        }
+        // Local recall (0.3.1): things he told the phone
+        // 莫栀 to remember, usable right away; the cloud
+        // still adjudicates them into long-term packs.
+        if !journalLine.isEmpty {
+            tail += turn(role: "system", content: "他让你记住的事（你在手机本地记下的，聊到相关的时候自然用上，别把清单复述出来）：\n\(journalLine)")
         }
         for message in trimmedHistory(history) {
             let role = message.role == .iuL ? "user" : "assistant"
@@ -174,6 +324,12 @@ enum PromptBuilder {
         let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         if let token = ThinkFilter.anchorToken(trimmed) {
             return "他这条只发了「\(trimmed)」。回话必须把 \(token) 说出来接住它（跟着数、逗他一句都行），开头不要用上一句的开头，不要只回「我在呢」。"
+        }
+        if ThinkFilter.isShortReplyInput(trimmed) {
+            // The strong prefill already opened the reply;
+            // the hint steers the continuation to concrete
+            // talk (0.3.2).
+            return "他这条只发了「\(trimmed)」。回话的开头已经替你起好了，接着往下说具体的话：问他今天的事、接刚才的话题、逗他一句都行，不要只回「我在」就停下，也不要重复上一句的开头。"
         }
         if ThinkFilter.isShortInput(trimmed) {
             return "他这条发得很短：「\(trimmed)」。接住这个具体内容回话，开头不要用上一句的开头，不要只回「我在呢」。"

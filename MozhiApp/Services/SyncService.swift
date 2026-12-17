@@ -162,6 +162,32 @@ final class SyncService: ObservableObject {
         }
     }
 
+    /// Recent journal entries as prompt text (0.3.1 local
+    /// recall): what he told the phone 莫栀 to remember is
+    /// usable by her immediately on the phone, not only
+    /// after the cloud merges it into the next pack. Newest
+    /// last, capped so the tail stays small.
+    func recentJournalText(limit: Int = 8) -> String {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: journalDirectory, includingPropertiesForKeys: nil) else { return "" }
+        let decoder = JSONDecoder()
+        var entries: [JournalEntry] = []
+        for file in files.filter({ $0.lastPathComponent.hasPrefix("phone-") && $0.pathExtension == "jsonl" })
+            .sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            for line in text.split(separator: "\n") {
+                if let entry = try? decoder.decode(JournalEntry.self, from: Data(line.utf8)) {
+                    entries.append(entry)
+                }
+            }
+        }
+        let recent = entries.suffix(limit)
+        guard !recent.isEmpty else { return "" }
+        let lines = recent.map { "- \($0.text)" }
+        return String(lines.joined(separator: "\n").prefix(600))
+    }
+
     private func appendJournal(_ entry: JournalEntry) {
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(entry),
