@@ -5,6 +5,7 @@ struct ContentView: View {
     @EnvironmentObject private var speechOutput: SpeechOutputService
     @State private var showSettings = false
     @State private var showDrawPage = false
+    @State private var showGifPage = false
     @State private var showBrowserPage = false
     @State private var showFiles = false
     @State private var browserInitialURL: String?
@@ -23,6 +24,12 @@ struct ContentView: View {
                             Image(systemName: "paintbrush")
                         }
                         .accessibilityLabel("画图页")
+                        Button {
+                            showGifPage = true
+                        } label: {
+                            Text("GIF").font(.footnote.weight(.semibold))
+                        }
+                        .accessibilityLabel("GIF 页")
                         Button {
                             showFiles = true
                         } label: {
@@ -52,6 +59,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showDrawPage) {
             DrawView()
+        }
+        .sheet(isPresented: $showGifPage) {
+            GifView()
         }
         .sheet(isPresented: $showFiles) {
             FilesView()
