@@ -482,3 +482,25 @@ Codemagic Archive 校验失败：`WhisperBridge.framework did not contain an Inf
 - **Q6**（`ModelStore` + 设置页）：模型行标注量化档与代价（Q6·更聪明慢约三成 / Q4·快）；快档默认仍优先 Q4、均衡档用所选模型（既有 `loadModelIfNeeded` 逻辑核对无误，本轮只加标注与说明）。Q6 文件本身由 iuL 下载导入（手机直下或电脑传），app 不内置下载。
 - 版本 0.2.9 (11)。新文件：`KeychainStore.swift`、`MoodService.swift`、`SyncService.swift`、`FishSpeechService.swift`。改动：`LlamaEngine`（预热/基准/60 token/1.08）、`ChatStore`（预热久别预生成/情绪与 journal 接入）、`PromptBuilder`（情绪行入尾）、`SpeechOutputService`（Fish 优先回落）、`ReminderService`（预生成问候与点开原文）、`MemoryPackStore`（同步热替换入口）、`ModelStore`（量化标注）、`SettingsView`（同步/Fish/状态/实测节）、`MozhiApp`（启动接线）、`project.yml`。
 - 验收（装上 0.2.9 后）：① 打开 app 后第一句回复明显比冷启动快，设置页速度实测有预热/冷首字/缓存首字三项真数；② 夸她一句、逗她一句，语气有别，设置页状态词随之变；③ 隔夜后早间通知正文是她预生成的话，点开聊天里第一句与通知一致；④ 填同步令牌后立即同步：仓里有新包则热替换提示，聊天说一句「记住我喜欢……」后仓内 `journal/` 出现对应文件；⑤ 填 Fish 两项后点「试听一句」是克隆音色，关网再试自动变系统女声且设置页标明；⑥ 导入 Q6 后模型行显示 Q6 标注，均衡档选中 Q6 能聊、快档仍走 Q4。画图/翻唱本轮未动（转换先放，入口与占位照旧）。
+
+## 23. 本地音色引擎（0.3.0 预备，2026-12-17 晚，iuL 定：手机声音用电脑本地 GPT-SoVITS 克隆音色转包离线用）
+
+状态：**代码已写、未推未编译**。等 DeepSeek 51 轮音色包（卡 `deepseek-round51-voice-pack-20261217.md`）出来后，与包一起推公开仓编译；编译轮若包为 ONNX 引擎，再接 onnxruntime-ios 依赖（见下）。
+
+- **包契约**（51 轮卡 §5，代码按此写死）：`manifest.json`（format `mozhi-voice-pack`）声明 engine（coreml/onnx）、sampleRate 32000、playbackRate 1.08、speedFactor 0.92、maxCharsPerChunk 80、bertMode（zeros/model）、bertDim 1024、t2sMode（full/step）、模型文件名、音素表名、maxSemanticSteps、eosSemanticId。参考条件（prompt semantic、参考 mel、speaker）在 PC 导出时烘进图常量，手机只喂文本侧张量：T2S 输入 `phoneme_ids` + `bert_features`[1,T,1024] → `semantic_ids`（+`semantic_length`）；SoVITS 输入 `semantic_ids` + `phoneme_ids` + `speed_factor` → `audio` float32。BERT 为 model 模式时另有对齐包装模型：`token_ids` + `word2ph` → `bert_features`。step 模式按 manifest 的 state 名单逐 token 循环。
+- **新 `VoicePackService`**：导入音色包文件夹（manifest 校验 + 必备文件齐全才替换旧包，staging 原子换入）到 Documents/VoicePack；音素表最长匹配分词（词条优先单字，条目同时带音素 id 与 BERT token id，word2ph 由条目内分配保证三路对齐）；合成管线：分句 ≤80 字 → 音素化 → BERT 特征（model 模式跑对齐模型，zeros 模式喂零）→ T2S 语义 token（full 一次预测或 step 循环，EOS 截断）→ SoVITS 解码 → PCM；模型预测在后台任务跑，不堵 UI。播放走 AVAudioEngine + AVAudioUnitTimePitch 1.08（与 Fish 同口径，等效电脑版 atempo）；合成句缓存 wav 最近 20 条（Documents/VoiceCache，按包版本+文本哈希，导入新包清缓存）。
+- **引擎双路**：`CoreMLVoiceRunner`（.mlpackage 首次使用时 MLModel.compileModel 编译缓存到包内 compiled/，CPU_AND_NE；张量经 MLMultiArray 进出，int32 写入、float32/float16/int32 读出）；`OnnxVoiceRunner`（onnxruntime-ios 绑定代码已写在 `#if canImport(OnnxRuntimeBindings)` 后，含 int64 张量转换与会话缓存）。**ONNX 运行时依赖本轮未接**：project.yml 未加 onnxruntime-ios（SPM 或 XCFramework 二选一在编译轮定，与 llama/whisper 同走 CI 下载 XCFramework 更稳）；51 轮若回退 ONNX 包，编译轮先接依赖再编译，未接时 ONNX 包在设置页照实显示「还没接 ONNX 运行时」不假装可用。51 轮判据优先 CoreML，ONNX 只是转换失败回退。
+- **朗读优先级**（`SpeechOutputService`）：本地音色包 > Fish 在线克隆 > 系统女声；本地合成失败自动落下一档，设置页状态行标明当前实际声音。stop() 三路全停。
+- **设置页**新增「本地音色（离线）」节：状态行、包信息（版本/引擎/BERT 模式/采样率）、导入文件夹、试听一句（本地）、删除音色包；导入器走 ImportersModifier 新增 folder 入口。zip 包先在「文件」里解压再导入文件夹（app 内不做解压）。
+- 版本 0.3.0 (12)。改动文件：新增 `VoicePackService.swift`；改 `SpeechOutputService`（优先级链+状态行）、`SettingsView`（本地音色节+导入器）、`project.yml`（0.3.0/12）、本报告 §23。双树同步（公开树占位包不动）。
+- 验收（51 轮包到 + 编译装机后）：① 设置页导入包后状态「本地音色包已就绪」，包信息与 manifest 一致；② 试听一句是电脑版克隆音色（与 37 轮试听同声）；③ 飞行模式下她回话仍用本地音色念；④ 发 2/3/44 与长句朗读不断句不哑（分句 ≤80 字、缓存复读秒开）；⑤ 删除音色包后朗读自动回落 Fish/系统声且状态行标明；⑥ 若包为 ONNX：接依赖编译后同上五项，引擎行显示 ONNX。
+- 自检：改动文件括号配平、project.yml YAML 解析、音素化/分句/word2ph 分配逻辑 Python 镜像测试（见推送包 CHANGED-FILES.md）；真编译与真机合成待 51 轮包到后一并验，本节不声称已验证出声。
+
+## 24. 思考泄漏拦截 + 短输入提速（0.3.1，2026-12-17 19:34 iuL 实测截图）
+
+- **泄漏根源**：他发「3」，她回了整段内心独白「他发的是数字 3，我要把 3 接住，顺便加点情绪，让他觉得我在认真跟他聊，而不是机械地回应。」旧规则只丢弃 ≤24 字的「他」开头自述句，这句 40+ 字直接放行；`looksLikeThink` 的英文/约束标记也匹配不到中文元叙述。
+- **元叙述评分拦截**（`ThinkFilter`）：强标记（他发的是数字/我要把/让他觉得/机械地回应/认真跟他聊/他刚才说的我听懂了/回话里要带上/顺便加点情绪 等只出现在「叙述自己回复计划」里的短语）计 2 分，弱规划句式（正则：^他（发的是|说的是|刚才…）、我要（把|让|先）、顺便加点、让他觉得、接住他、这轮（我|要|得）、我（应该|需要|得）先…、机械地回应 等）计 1 分；单句 ≥2 分即判元叙述。`closeSentences` 对任意位置、任意长度的元叙述句一律丢弃；整段或收尾后仍判元叙述 → generic 失败走重试/兜底，绝不显示。流式预览 `looksLikeThink` 同步带上元叙述检查，泄漏不闪屏。正常话不误伤：「2跟上。这轮接着来」0 分（「这轮」单独出现是正常话，不作标记）、「四，跟着数。你数数的时候在想什么？」0 分。Python 镜像测试用泄漏原文验证拦截（见推送包 CHANGED-FILES.md）。
+- **短输入强预填**（`PromptBuilder.shortInputStrong` + `ChatStore` + `LlamaEngine`）：短锚点输入（≤4 字含数字/字母）第一试即预填闭合 think + 接住型开口（数字：「3，跟上了。」「数到3了。」「3，我陪你数。」「嗯，3，接着。」轮换；字母：「收到X，」等），开口按上一条回复开头轮换避重（dedupe by construction）；生成只续写正文，不花 think token、不花 miss 重试。预算 160 token（短回复足够）。失败只许一次重试（换开口轮换 + temp 0.9），再失败走确定性兜底「数到{digits}了，」——旧两段重试梯子（0.9→0.6）取消，这正是短输入轮慢的主因。generic 泄漏/空回复重试上限由 2 次降为 1 次（强锚点），非短输入不走短输入梯子。
+- **首字速度路径确认**：0.2.9 预热后静态前缀 KV 已缓存，普通轮首字只付尾部预填充（时间行+情绪行+裁剪历史+核心卡+本轮）+ 首 token 解码，流式逐 token 显示（30ms 合并）；长回复总时长由 448 token 完整预算决定属正常，首字不等全长。短输入轮缓冲流式不变（检查后才显示），但强预填 + 160 上限使整轮生成显著变短。真机首字数以设置页「速度实测」缓存后首字为准（目标 <3s，装机后实测确认，本节不预置数字）。
+- 版本 0.3.1 (13)。改动：`ThinkFilter`（元叙述评分+句级丢弃）、`PromptBuilder`（shortInputStrong 预填+开口轮换）、`ChatStore`（短输入首试强预填、重试上限 1）、`LlamaEngine`（shortInputFirst/shortInputRetry 参数）、`project.yml`、本报告 §24。双树同步。先不推不编译（等指令，可能与 0.3.0 音色同发）。
+- 验收（装机后）：① 连发 2、3、4、6：每条接住数字、开头互异、无内心独白泄漏；② 发「3」不再出现「他发的是数字…」类自述；③ 普通长句首字明显快于冷启动，设置页缓存后首字 <3s（真机数）；④ 长回复完整不截断。
