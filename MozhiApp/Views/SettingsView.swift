@@ -36,6 +36,7 @@ struct SettingsView: View {
     @State private var benchmark: SpeedBenchmark?
     @StateObject private var moodService = MoodService.shared
     @StateObject private var syncService = SyncService.shared
+    @StateObject private var learnService = LearnService.shared
     @StateObject private var fishSpeech = FishSpeechService.shared
     @StateObject private var voicePack = VoicePackService.shared
     @State private var showVoicePackImporter = false
@@ -108,6 +109,7 @@ struct SettingsView: View {
         Form {
             memorySection
             syncSection
+            learnSection
             modelSection
             speedTierSection
             metricsSection
@@ -192,6 +194,36 @@ struct SettingsView: View {
             Text("令牌只存在这台手机的钥匙串里。打开 app 时她自动查私有仓里的新记忆包、校验后换上；聊天里值得记的事会回传给云端的她合并。没填令牌时这节关着，手动导入照常。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    /// What she taught herself on this phone (0.3.7):
+    /// local rules formed from his corrections, her own
+    /// misses, and phrases he keeps using. Provisional
+    /// until the cloud distills them into the pack.
+    private var learnSection: some View {
+        Section("她学到的") {
+            if learnService.ruleCount == 0 {
+                Text("还没学到新接法。你纠正她、或者她接不住你的短话时，她会自己记下来，攒够两次就生成一条临时接法，下次同类的话当场改。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                LabeledContent("临时接法", value: "\(learnService.ruleCount) 条")
+                ForEach(learnService.recentRules) { rule in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(rule.label)
+                        Text(rule.note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button("清空她学到的", role: .destructive) {
+                    learnService.clearAll()
+                }
+                Text("这些是她在这台手机上自己攒的临时接法，只影响她怎么接话。同步时它们会回传给云端的她，审过后并入正式分类和记忆包。清空只清手机上的临时接法和计数，同步记录还在。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
