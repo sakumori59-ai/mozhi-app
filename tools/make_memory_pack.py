@@ -17,8 +17,11 @@ by \\x01). MemoryPackStore.verifyChecksum rebuilds the identical
 string in Swift.
 
 Usage:
-  python3 make_memory_pack.py [--out PATH] [--pack-version N]
+  python3 make_memory_pack.py [--out PATH] [--pack-version N] [--phone]
 Default out: ../MozhiApp/Resources/memory-pack.json (the bundled pack).
+--phone switches to the phone-caliber sources (fact v6.4-phone,
+core v6.8-phone, examples v8.2-phone). Real phone packs go to the
+Drive sync folder, never into the public code repo.
 """
 
 import argparse
@@ -41,6 +44,13 @@ FACT_CARD_VERSION = "v6.4"
 CORE_CARD_VERSION = "v6.8"
 EXAMPLES_VERSION = "v8.2"
 
+FACT_CARD_PHONE = FILES / "local-fact-card-v66-phone.md"
+CORE_CARD_PHONE = FILES / "local-core-card-v74-phone.md"
+EXAMPLES_PHONE = FILES / "mozhi-example-dialogues-v88-phone.md"
+FACT_CARD_VERSION_PHONE = "v6.6-phone"
+CORE_CARD_VERSION_PHONE = "v7.4-phone"
+EXAMPLES_VERSION_PHONE = "v8.8-phone"
+
 # Persona excerpts are capped so the 4B model's 8192-token context
 # keeps room for examples + history. The fact/core cards carry the
 # binding rules; the summary is background color.
@@ -59,18 +69,46 @@ def read_text(path: Path) -> str:
 
 def parse_examples(markdown: str) -> list[dict]:
     """Extract iuL：/莫栀： pairs. Assistant text keeps any
-    <think>...</think> prefix so few-shot turns teach the format."""
+    <think>...</think> prefix so few-shot turns teach the format.
+    Multi-line assistant replies (e.g. a ```file block) keep
+    their continuation lines until a blank line or the next
+    turn; lines inside a fenced block are kept verbatim."""
     pairs = []
     user = None
+    assistant_lines: list[str] | None = None
+    in_fence = False
+
+    def flush() -> None:
+        nonlocal user, assistant_lines, in_fence
+        if user is not None and assistant_lines:
+            assistant = "\n".join(assistant_lines).strip()
+            if assistant:
+                pairs.append({"user": user, "assistant": assistant})
+        user = None
+        assistant_lines = None
+        in_fence = False
+
     for raw_line in markdown.splitlines():
         line = raw_line.strip()
+        if assistant_lines is not None and in_fence:
+            assistant_lines.append(raw_line.rstrip())
+            if line.startswith("```"):
+                in_fence = False
+            continue
         if line.startswith("iuL："):
+            flush()
             user = line[len("iuL："):].strip()
         elif line.startswith("莫栀：") and user is not None:
-            assistant = line[len("莫栀："):].strip()
-            if user and assistant:
-                pairs.append({"user": user, "assistant": assistant})
-            user = None
+            assistant_lines = [line[len("莫栀："):].strip()]
+            in_fence = assistant_lines[0].count("```") % 2 == 1
+        elif assistant_lines is not None:
+            if not line or line.startswith("##") or line.startswith("- "):
+                flush()
+            else:
+                assistant_lines.append(line)
+                if line.count("```") % 2 == 1:
+                    in_fence = not in_fence
+    flush()
     if not pairs:
         sys.exit("no example pairs parsed; check the examples file format")
     return pairs
@@ -154,22 +192,33 @@ def main() -> None:
                     / "MozhiApp/Resources/memory-pack.json"),
     )
     parser.add_argument("--pack-version", type=int, default=1)
+    parser.add_argument("--phone", action="store_true",
+                        help="use phone-caliber cards and examples")
     args = parser.parse_args()
 
-    fact_card_raw = read_text(FACT_CARD)
-    core_card_raw = read_text(CORE_CARD)
+    if args.phone:
+        fact_src, core_src, ex_src = FACT_CARD_PHONE, CORE_CARD_PHONE, EXAMPLES_PHONE
+        fact_ver = FACT_CARD_VERSION_PHONE
+        core_ver = CORE_CARD_VERSION_PHONE
+        ex_ver = EXAMPLES_VERSION_PHONE
+    else:
+        fact_src, core_src, ex_src = FACT_CARD, CORE_CARD, EXAMPLES
+        fact_ver, core_ver, ex_ver = FACT_CARD_VERSION, CORE_CARD_VERSION, EXAMPLES_VERSION
+
+    fact_card_raw = read_text(fact_src)
+    core_card_raw = read_text(core_src)
     fact_card = fact_card_raw.strip()
     core_card = core_card_raw.strip()
-    examples_md = read_text(EXAMPLES)
+    examples_md = read_text(ex_src)
     examples = parse_examples(examples_md)
 
     cst = timezone(timedelta(hours=8))
     pack = {
         "packVersion": args.pack_version,
         "generatedAt": datetime.now(cst).strftime("%Y-%m-%dT%H:%M:%S+08:00"),
-        "factCardVersion": FACT_CARD_VERSION,
-        "coreCardVersion": CORE_CARD_VERSION,
-        "examplesVersion": EXAMPLES_VERSION,
+        "factCardVersion": fact_ver,
+        "coreCardVersion": core_ver,
+        "examplesVersion": ex_ver,
         "personaSummary": persona_excerpts(read_text(MEMORY_MD)),
         "factCard": fact_card,
         "coreCard": core_card,
