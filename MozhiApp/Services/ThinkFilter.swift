@@ -387,6 +387,96 @@ enum ThinkFilter {
         String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12))
     }
 
+    /// Theme markers for the semantic-repeat guard
+    /// (0.3.8): fine-grained subtopic phrases, defined
+    /// per short kind / emoji meaning. The 21:47 test
+    /// had three emoji replies in a row circling the
+    /// same meta-theme ("试我 / 考我 / 皱眉") — opening
+    /// dedupe cannot catch that, because the openings
+    /// differ while the theme repeats. A new reply that
+    /// shares a subtopic marker with the previous reply
+    /// fails and retries with the next lead, whose
+    /// subtopic PromptBuilder already rotated away.
+    /// Markers stay phrase-specific (not broad theme
+    /// words) so a 👍 chain can keep praising in fresh
+    /// words ("夸我呢" → "认可收到") without failing.
+    static let topicMarkers: [(topic: String, phrases: [String])] = [
+        // Testing-probe meta-theme (all short kinds):
+        // one topic, so "试我" after "考我" still reads
+        // as the same circling theme.
+        ("probe", ["试我", "考我", "查岗", "接不接得住", "接不住",
+                   "接得住", "连着试", "连发了"]),
+        // Thinking face 🤔 subtopics: brow-reading is
+        // one subtopic ("皱眉" after "琢磨" repeats),
+        // the rest rotate as distinct angles.
+        ("faceRead", ["皱眉", "琢磨"]),
+        ("faceStuck", ["想不通"]),
+        ("faceMatter", ["有心事"]),
+        ("faceAskThink", ["想什么呢", "想什么"]),
+        ("faceThinkTogether", ["陪你想"]),
+        // Praise 👍/👌 subtopics.
+        ("praiseAsk", ["夸我", "夸奖"]),
+        ("praiseOk", ["认可"]),
+        ("praiseLike", ["点赞"]),
+        ("praiseProud", ["得意"]),
+        ("praiseRight", ["说对了", "满意了"]),
+        // Surprise 😮/😲 subtopics.
+        ("surpriseEyes", ["瞪大", "瞪眼"]),
+        ("surpriseNews", ["听见什么消息", "出什么事", "发生什么"]),
+        ("surpriseAsk", ["看见什么", "吃惊"]),
+        // Eye-roll 🙄 subtopics.
+        ("eyeRoll", ["白眼"]),
+        ("eyeDislike", ["嫌弃"]),
+        // Sleepy 😴 subtopics.
+        ("sleepy", ["困了", "困成", "睁不开"]),
+        ("sleepyNap", ["眯一会儿", "靠着", "想睡"]),
+        // Shush 🤫 subtopics.
+        ("shush", ["嘘", "小声", "别出声", "不出声"]),
+        ("shushSecret", ["悄悄话", "藏了什么话"]),
+        // Peek 🫣 subtopics.
+        ("peek", ["偷看", "捂着脸"]),
+        ("peekFace", ["露个脸", "别藏了"]),
+        // Angry 😡 subtopics.
+        ("angryPlay", ["陪你闹", "闹呢", "闹上了"]),
+        ("angryFire", ["火气", "气成这样"]),
+        ("angryCalm", ["消消气", "先消气"]),
+        // Sad 😭 subtopics.
+        ("sadTears", ["眼睛都湿", "眼睛湿"]),
+        ("sadWho", ["谁欺负你", "欺负你了"]),
+        ("sadCry", ["不哭"]),
+        // Laughing 😂 subtopics.
+        ("laughAsk", ["笑什么", "笑成这样"]),
+        ("laughFun", ["好玩的", "好事了"]),
+        // Affection 🥰 subtopics.
+        ("affectionSticky", ["黏我", "这么甜"]),
+        ("affectionMiss", ["想我了", "我也想你"]),
+        // Generic short-turn meta-themes.
+        ("tease", ["逗我", "逗你"]),
+        ("countFee", ["收费陪数"]),
+        ("progressRunning", ["在弄呢", "还在弄", "没卡"]),
+    ]
+
+    /// Subtopics present in a reply, by marker phrases.
+    static func topics(in text: String) -> Set<String> {
+        var out: Set<String> = []
+        for entry in topicMarkers
+        where entry.phrases.contains(where: { text.contains($0) }) {
+            out.insert(entry.topic)
+        }
+        return out
+    }
+
+    /// Semantic-repeat guard (0.3.8): the new reply
+    /// shares a subtopic marker with the previous reply
+    /// — same theme in different words ("又试我呢" →
+    /// "考我呢"). Retrying picks the next lead, which
+    /// PromptBuilder rotated to a different subtopic.
+    static func topicRepeatFails(spoken: String,
+                                 previousSpoken: String) -> Bool {
+        guard !spoken.isEmpty, !previousSpoken.isEmpty else { return false }
+        return !topics(in: spoken).isDisjoint(with: topics(in: previousSpoken))
+    }
+
     /// Cross-turn dedupe (proxy v2.7): the new reply opens
     /// with the same 12 characters as the previous one. The
     /// phone adds the template collapses seen 2026-12-17:
@@ -407,6 +497,14 @@ enum ThinkFilter {
             return true
         }
         if isShortTurn, isThinReply(spoken), isThinReply(previousSpoken) {
+            return true
+        }
+        // Semantic repeat (0.3.8): same subtopic theme
+        // as the previous reply, even with a fresh
+        // opening — the 21:47 emoji chain circled
+        // 试我/考我/皱眉 three replies running.
+        if isShortTurn,
+           topicRepeatFails(spoken: spoken, previousSpoken: previousSpoken) {
             return true
         }
         return false

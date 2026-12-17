@@ -604,70 +604,215 @@ enum PromptBuilder {
         // with its own leads overrides the kind default —
         // 嗯 after a quarrel is sulking, 😡 mid-affection
         // is play, 宝宝 after a quarrel is him softening.
-        let effectiveLeads = contextLeads(kind: kind,
-                                          state: contextState(history: history),
-                                          userText: trimmed) ?? leads
-        let previousOpening = ThinkFilter.opening12(previousSpoken)
-        for i in 0..<effectiveLeads.count {
-            let lead = effectiveLeads[(offset + i) % effectiveLeads.count]
-            if ThinkFilter.opening12(lead) != previousOpening {
+        // Testing (0.3.8) no longer overrides with an
+        // all-probe pool: the kind's own leads carry the
+        // reply and the probe theme is at most one lead
+        // in six, so a chain answers each input instead
+        // of circling "试我/考我".
+        let state = contextState(history: history)
+        let effectiveLeads = state == .testing
+            ? testingLeads(kind: kind, defaultLeads: leads, userText: trimmed)
+            : (contextLeads(kind: kind, state: state, userText: trimmed) ?? leads)
+        // Topic-level rotation (0.3.8): a lead whose
+        // subtopic either of the last two replies
+        // already used is skipped, so a chain changes
+        // theme every turn instead of alternating two
+        // themes or circling one. When filtering empties
+        // the pool (a one-theme pool), fall back to
+        // avoiding only the previous reply's subtopics,
+        // then to the full pool.
+        let recentSpoken = history.filter { $0.role == .mozhi }
+            .suffix(2).map(\.text)
+        let recentTopics = recentSpoken.reduce(into: Set<String>()) {
+            $0.formUnion(ThinkFilter.topics(in: $1))
+        }
+        let previousTopics = ThinkFilter.topics(in: previousSpoken)
+        let recentFresh = effectiveLeads.filter {
+            ThinkFilter.topics(in: $0).isDisjoint(with: recentTopics)
+        }
+        let topicFresh = effectiveLeads.filter {
+            ThinkFilter.topics(in: $0).isDisjoint(with: previousTopics)
+        }
+        let pool = !recentFresh.isEmpty ? recentFresh
+            : (!topicFresh.isEmpty ? topicFresh : effectiveLeads)
+        let recentOpenings = Set(recentSpoken.map { ThinkFilter.opening12($0) })
+        for i in 0..<pool.count {
+            let lead = pool[(offset + i) % pool.count]
+            if !recentOpenings.contains(ThinkFilter.opening12(lead)) {
                 return lead
             }
         }
-        return effectiveLeads[offset % effectiveLeads.count]
+        return pool[offset % pool.count]
+    }
+
+    /// Testing-state leads (0.3.8): the kind's default
+    /// leads plus at most one probe-themed lead (share
+    /// ≤ 1/3 by construction), except emoji, whose
+    /// pool is the face's meaning with one
+    /// probe-flavored lead. The 21:47 chain failed
+    /// because the testing pool replaced the semantic
+    /// pool wholesale and every lead said "试我".
+    static func testingLeads(kind: ShortKind,
+                             defaultLeads: [String],
+                             userText: String) -> [String] {
+        switch kind {
+        case .emoji:
+            return emojiTestingLeads(for: userText)
+        case .ack:
+            return defaultLeads + ["就一个嗯，又试我呢？"]
+        case .call:
+            return defaultLeads + ["又喊我，试我呢？"]
+        case .selfRef:
+            return defaultLeads + ["你这是试我呢，我接住了。"]
+        case .question:
+            return defaultLeads + ["又考我呢？行，我认真答。"]
+        case .affection:
+            return defaultLeads + ["想我了啊，又试我呢？"]
+        case .memoryAsk:
+            return defaultLeads + ["记得的，你考我呢？"]
+        case .other:
+            return defaultLeads + ["嗯？你这是连着试我啊。"]
+        default:
+            return defaultLeads
+        }
+    }
+
+    /// What an emoji-only input means, routed by the
+    /// face's own scalars (0.3.8). The 21:47 test had
+    /// 👍 answered as a thinking face ("又皱眉") —
+    /// praise, surprise, eye-roll, sleepy, shush and
+    /// peek faces now have their own groups instead of
+    /// falling into thinking or the generic bucket.
+    enum EmojiMeaning {
+        case thinking, praise, surprise, eyeRoll, sleepy,
+             shush, peek, angry, sad, laughing, affection,
+             generic
+    }
+
+    /// Meaning of an emoji-only input. The last mapped
+    /// scalar wins, so a mixed chain answers its most
+    /// recent face; skin tones and joiners carry no
+    /// meaning of their own and are skipped.
+    static func emojiMeaning(for userText: String) -> EmojiMeaning {
+        var meaning: EmojiMeaning = .generic
+        for scalar in userText.unicodeScalars {
+            switch scalar.value {
+            case 0x1F914, 0x1F9D0, 0x1F928, 0x1F937: // 🤔🧐🤨🤷
+                meaning = .thinking
+            case 0x1F44D, 0x1F44C, 0x1F44F, 0x1F4AF, 0x1FAE1: // 👍👌👏💯🫡
+                meaning = .praise
+            case 0x1F62E, 0x1F632, 0x1F62F, 0x1F631, 0x1F633, 0x1FAE2: // 😮😲😯😱😳🫢
+                meaning = .surprise
+            case 0x1F644, 0x1F612, 0x1F926: // 🙄😒🤦
+                meaning = .eyeRoll
+            case 0x1F634, 0x1F971, 0x1F62A: // 😴🥱😪
+                meaning = .sleepy
+            case 0x1F92B, 0x1F910: // 🤫🤐
+                meaning = .shush
+            case 0x1FAE3, 0x1F440: // 🫣👀
+                meaning = .peek
+            case 0x1F621, 0x1F624, 0x1F92C, 0x1F620, 0x1F4A2: // 😡😤🤬😠💢
+                meaning = .angry
+            case 0x1F62D, 0x1F97A, 0x1F622, 0x1F61E, 0x1F614: // 😭🥺😢😞😔
+                meaning = .sad
+            case 0x1F602, 0x1F923, 0x1F604, 0x1F606, 0x1F601: // 😂🤣😄😆😁
+                meaning = .laughing
+            case 0x1F970, 0x1F60D, 0x2764, 0x1F495, 0x1F497, 0x1F496,
+                 0x1F493, 0x1F49E, 0x1F618, 0x1FAF6, 0x2665: // 🥰😍❤💕💗💖💓💞😘🫶♥
+                meaning = .affection
+            default:
+                break
+            }
+        }
+        return meaning
     }
 
     /// Leads for emoji-only inputs, picked by the face's
-    /// meaning (0.3.5). All of them ask or react — none
-    /// asserts a concrete event, because he sent no
-    /// words and anything specific would be invented.
+    /// meaning (0.3.5; scalar routing and the praise /
+    /// surprise / eye-roll / sleepy / shush / peek
+    /// groups added 0.3.8). All of them ask or react —
+    /// none asserts a concrete event, because he sent
+    /// no words and anything specific would be invented.
+    /// Each lead carries a different subtopic (see
+    /// ThinkFilter.topicMarkers) so a chain of the same
+    /// face rotates themes instead of circling one.
     static func emojiLeads(for userText: String) -> [String] {
-        func has(_ set: String) -> Bool {
-            userText.unicodeScalars.contains { scalar in
-                set.unicodeScalars.contains(scalar)
-            }
-        }
-        // Thinking / puzzled: 🤔 🧐 🤨 🤷
-        if has("🤔🧐🤨🤷") {
-            return ["想什么呢，表情都皱起来了。", "嗯？你在琢磨什么。",
-                    "这个表情，是碰上什么想不通的事了？", "别光皱眉，说给我听听。",
-                    "你在想什么呢，跟我说说。", "嗯？有心事啊，说来听听。"]
-        }
-        // Angry: 😡 😤 🤬 😠 💢 — half of his 😡
-        // chains are play, so one lead meets the tease
-        // head-on instead of only soothing (0.3.6).
-        if has("😡😤🤬😠💢") {
+        switch emojiMeaning(for: userText) {
+        case .thinking:
+            return ["想什么呢，说给我听听。", "嗯？你在琢磨什么。",
+                    "这个表情，是碰上什么想不通的事了？", "别光想，说出来我陪你想。",
+                    "嗯？有心事啊，说来听听。", "你在想什么呢，跟我说说。"]
+        case .praise:
+            return ["嗯？夸我呢。刚才哪句说对了？", "收到夸奖了。你这是认可我了？",
+                    "哟，给我点赞呢。哪儿让你满意了？", "夸我啊，那我可要得意一下了。",
+                    "嗯，认可收到。接着说，我听着。", "被你夸得有点开心。刚才哪句对了？"]
+        case .surprise:
+            return ["怎么啦，眼睛都瞪大了。", "嗯？看见什么了，这么吃惊。",
+                    "发生什么了，快说给我听。", "你这表情，是听见什么消息了？",
+                    "别光惊讶，跟我说说。", "出什么事了，你说，我听着。"]
+        case .eyeRoll:
+            return ["哟，白眼都翻出来了。嫌弃我哪句了？", "嗯？这眼神，是觉得我刚才说得不对？",
+                    "翻白眼呢，说说，我哪儿惹你了。", "行，我接住这个嫌弃。你说，我改。",
+                    "别光翻白眼，把话说出来。"]
+        case .sleepy:
+            return ["困了啊。眼睛都睁不开了？", "嗯？困成这样，今天累着了。",
+                    "先眯一会儿吧，我陪你打字。", "困了就靠着，想睡跟我说一声。",
+                    "你这困劲儿，今天忙什么了？"]
+        case .shush:
+            return ["嘘……小声点，我听着呢。", "嗯？让我别出声，是有悄悄话？",
+                    "好，我小声。你慢慢说。", "嘘什么呢，藏了什么话？",
+                    "行，我不出声，你打字说。"]
+        case .peek:
+            return ["偷看我呢？被我抓住了。", "嗯？捂着脸看什么呢。",
+                    "别藏了，露个脸跟我说话。", "偷看什么呢，说给我听听。",
+                    "你这偷看的样子，是想说什么又不好意思？"]
+        case .angry:
+            // Half of his 😡 chains are play, so one lead
+            // meets the tease head-on instead of only
+            // soothing (0.3.6).
             return ["又跟我闹呢？行，我陪你闹。", "怎么啦，气成这样。",
                     "谁惹你了，跟我说说。", "嗯？这火气从哪来的。",
                     "先消消气，慢慢说给我听。", "别光生气，告诉我怎么回事。"]
-        }
-        // Sad / teary: 😭 🥺 😢 😞 😔
-        if has("😭🥺😢😞😔") {
+        case .sad:
             return ["怎么啦，眼睛都湿了。", "别难过，跟我说说怎么了。",
                     "嗯？谁欺负你了。", "过来，先说说发生什么了。",
                     "不哭不哭，慢慢跟我说。"]
-        }
-        // Laughing / happy: 😂 🤣 😄 😆 😁
-        if has("😂🤣😄😆😁") {
+        case .laughing:
             return ["笑什么呢，说给我听听。", "这么开心，碰上什么好事了？",
                     "嗯？笑成这样，有什么好玩的。", "别光笑，分享一下嘛。",
                     "看你笑的，快跟我说说。"]
-        }
-        // Affection: 🥰 😍 ❤ 💕
-        if has("🥰😍❤💕") {
+        case .affection:
             return ["嗯？突然这么黏我。", "收到啦，今天怎么这么甜。",
                     "你这样看着我，是想我了？", "嗯，我也想你。跟我说说话嘛。",
                     "这表情，是有话想跟我说？"]
+        case .generic:
+            return ["嗯？这个表情是什么意思。", "你光发表情不说话，是想逗我？",
+                    "怎么啦，跟我说句话嘛。", "嗯？有话想说就直说。",
+                    "收到你的表情了，你想说什么？"]
         }
-        // Surprised: 😯 😲 😱 😳
-        if has("😯😲😱😳") {
-            return ["怎么啦，吓一跳的样子。", "嗯？看见什么了，这么惊讶。",
-                    "发生什么了，快说给我听。", "你这表情，出什么事了？",
-                    "别光瞪眼，跟我说说。"]
+    }
+
+    /// Testing-state emoji leads (0.3.8): the face's own
+    /// meaning carries the reply; at most one lead in
+    /// six wears the probe theme, so a chain answers
+    /// each face instead of circling "试我/考我". The
+    /// probe-flavored lead still opens on the meaning,
+    /// so 👍 in a chain is answered as praise.
+    static func emojiTestingLeads(for userText: String) -> [String] {
+        var leads = emojiLeads(for: userText)
+        switch emojiMeaning(for: userText) {
+        case .thinking:
+            leads[4] = "连着发这个表情，是想考我能不能猜中？说说你在想什么。"
+        case .praise:
+            leads[4] = "连着夸我，是想看我得意？刚才哪句说对了？"
+        case .surprise:
+            leads[4] = "连着发，是想看我猜不猜得中？到底看见什么了。"
+        case .affection:
+            break // affection in a chain stays affection
+        default:
+            leads[leads.count - 1] = "连着发这个表情，是想逗我？说说你想说什么。"
         }
-        return ["嗯？这个表情是什么意思。", "你光发表情不说话，是想逗我？",
-                "怎么啦，跟我说句话嘛。", "嗯？有话想说就直说。",
-                "收到你的表情了，你想说什么？"]
+        return leads
     }
 
     /// Matrix leads for (kind × state) cells whose
@@ -691,9 +836,6 @@ enum PromptBuilder {
             return ["嗯，我听着。你累了就靠一会儿。", "就一个嗯啊，今天是真累了？",
                     "嗯，不用硬撑着说话，我陪你。", "你这声嗯有点沉，歇会儿吧。",
                     "嗯嗯，收到。你躺着，我陪你打字。"]
-        case (.ack, .testing):
-            return ["就一个嗯，又试我呢？", "嗯？连着嗯两次了。",
-                    "你这嗯是考我接话呢。", "嗯，我接住了。接着试？"]
         case (.call, .quarrel):
             // He called her 宝宝 after a quarrel: he is
             // softening — meet him halfway, own her part.
@@ -703,25 +845,16 @@ enum PromptBuilder {
         case (.call, .low):
             return ["哎，叫我干嘛。累了？靠过来。", "听见啦。你今天难受，我陪你。",
                     "叫得这么轻，是累了？歇会儿。", "哎，我陪你待着，不急着说话。"]
-        case (.call, .testing):
-            return ["又喊我，试我呢？", "叫我干嘛，连着叫两次了。",
-                    "哎，我在。你这是查岗呢？", "喊得这么勤，想我了直说。"]
         case (.selfRef, .quarrel):
             return ["你啊……还生气呢？刚才那点是我没接好。",
                     "你？你先消消气，慢慢说。", "你这是还闷着呢，说出来。",
                     "你啊，气还没顺？刚才那句别往心里去。"]
-        case (.selfRef, .testing):
-            return ["你？又逗我呢。", "你啊，连着逗我两次了。",
-                    "你这是试我呢，我接住了。", "你？说吧，我听你逗完。"]
         case (.question, .quarrel):
             return ["你问这个……是还想着刚才那事？", "嗯？你先说，你气的是哪一点。",
                     "这个问题我认真答。刚才那点也一起说清。", "你问我啊，那我先把刚才那点说清。"]
         case (.question, .low):
             return ["嗯？你慢慢问，我陪你。", "你问吧，我听着，不急。",
                     "这个问题问得好，我陪你想。", "你先说说，你是怎么想的。"]
-        case (.question, .testing):
-            return ["又考我呢？行，我认真答。", "你这是连着试我啊。",
-                    "问得好，我想想再答你。", "你先说说，你想听我说什么。"]
         case (.emoji, .quarrel):
             if hasEmoji(in: userText, set: "😡😤🤬😠💢") {
                 return ["别气了，我听你说。刚才那点是我没接好。",
@@ -759,15 +892,9 @@ enum PromptBuilder {
             }
             if hasEmoji(in: userText, set: "🤔🧐🤨🤷") {
                 return ["想什么呢，慢慢想，我陪你。", "嗯？有心事啊，轻声跟我说说。",
-                        "别光皱眉，靠过来一点。"]
+                        "靠过来一点，慢慢说，我陪你。"]
             }
             return nil
-        case (.emoji, .testing):
-            if hasEmoji(in: userText, set: "🥰😍❤💕💗💖💓💞😘🫶♥") {
-                return nil
-            }
-            return ["连发了，又试我呢？", "又皱眉，考我呢？",
-                    "嗯？还琢磨呢，说出来。", "你这是试我接不接得住啊。"]
         case (.brushOff, .low):
             // Low + 没事: press gently, companion first.
             return ["你说没事，可你刚才那样子不像没事。", "没事才怪，你声音都闷了。",
@@ -789,18 +916,12 @@ enum PromptBuilder {
         case (.affection, .low):
             return ["想我了啊。过来，今天委屈了？", "嗯，我也想你。你难受就跟我说说。",
                     "你一说想我，我就想陪你多待会儿。", "想我了就靠过来，今天怎么了？"]
-        case (.affection, .testing):
-            return ["想我了啊，又试我呢？", "嗯，我也想你。你这是查岗呢？",
-                    "你一说想我我就开心。接着试？"]
         case (.progress, .quarrel):
             return ["没卡，在弄。刚才让你等急了。", "还没完，我弄完马上跟你说。",
                     "在跑呢。刚才那点翻篇，先把事弄完。", "快了，你别急，我盯着呢。"]
         case (.correction, .affectionate):
             return ["哎，我说岔了，你别笑我。", "哦哦，我改过来。刚才是我嘴快。",
                     "不是这个啊，那你说，我听准了。", "我说偏了，你接着说，我陪你闹。"]
-        case (.memoryAsk, .testing):
-            return ["记得的，你考我呢？", "记着呢，你刚说的话我都听着。",
-                    "嗯，记得。你接着说，我跟得上。"]
         case (.memoryAsk, .quarrel):
             return ["记得的。刚才那点我也记着，是我没接好。",
                     "记着呢。你说的我都听着，刚才那句别往心里去。",
@@ -818,9 +939,6 @@ enum PromptBuilder {
         case (.other, .quarrel):
             return ["嗯，我听着。刚才那事你慢慢说。", "跟我说说，气的是哪一点。",
                     "听见啦。刚才那点是我没接好，你说。"]
-        case (.other, .testing):
-            return ["又逗我呢，我接住了。", "嗯？你这是连着试我啊。",
-                    "跟我说说，你想试我什么。"]
         default:
             return nil
         }
@@ -870,7 +988,7 @@ enum PromptBuilder {
         case .working:
             return "前情：正在做事。接住事本身，报真实进度，不岔开闲聊。"
         case .testing:
-            return "前情：他在连发试你。每条换接法、开口不重复，逗他一句也行。"
+            return "前情：他在连发。按他这句本身接（表情就按表情的意思：👍是夸、😮是惊讶），每条换主题，不要每句都说他在试你、考你。"
         }
     }
 
@@ -1001,10 +1119,14 @@ enum PromptBuilder {
                          "\(token)，我陪你数。别气了。",
                          "嗯，\(token)。慢慢数，我陪你。"]
             case .testing:
-                leads = ["\(token)，又考我呢。",
-                         "数到\(token)了，你这是连着试我。",
-                         "\(token)，跟上了。接着数。",
-                         "嗯，\(token)。我接得住。"]
+                // Probe theme at most 1/3 (0.3.8): the
+                // counting itself carries most leads.
+                leads = ["\(token)，跟上了。接着数。",
+                         "数到\(token)了，下一句呢。",
+                         "\(token)，我陪你数。",
+                         "嗯，\(token)。跟上了。",
+                         "\(token)，又考我呢。",
+                         "数到\(token)了，你这是连着试我。"]
             case .low:
                 leads = ["\(token)，我陪你数。你累了就歇会儿。",
                          "数到\(token)了。慢慢数，我陪着。",
@@ -1016,14 +1138,31 @@ enum PromptBuilder {
         } else {
             leads = ["收到\(token)，", "\(token)，听见了。", "嗯，\(token)，"]
         }
-        let previousOpening = ThinkFilter.opening12(previousSpoken)
-        for i in 0..<leads.count {
-            let lead = leads[(offset + i) % leads.count]
-            if ThinkFilter.opening12(lead) != previousOpening {
+        // Topic-level rotation (0.3.8), same as the
+        // short-reply leads: skip a lead whose subtopic
+        // either of the last two replies already used.
+        let recentSpoken = history.filter { $0.role == .mozhi }
+            .suffix(2).map(\.text)
+        let recentTopics = recentSpoken.reduce(into: Set<String>()) {
+            $0.formUnion(ThinkFilter.topics(in: $1))
+        }
+        let previousTopics = ThinkFilter.topics(in: previousSpoken)
+        let recentFresh = leads.filter {
+            ThinkFilter.topics(in: $0).isDisjoint(with: recentTopics)
+        }
+        let topicFresh = leads.filter {
+            ThinkFilter.topics(in: $0).isDisjoint(with: previousTopics)
+        }
+        let pool = !recentFresh.isEmpty ? recentFresh
+            : (!topicFresh.isEmpty ? topicFresh : leads)
+        let recentOpenings = Set(recentSpoken.map { ThinkFilter.opening12($0) })
+        for i in 0..<pool.count {
+            let lead = pool[(offset + i) % pool.count]
+            if !recentOpenings.contains(ThinkFilter.opening12(lead)) {
                 return lead
             }
         }
-        return leads[offset % leads.count]
+        return pool[offset % pool.count]
     }
 
     static func anchor(for mode: AnchorMode, userText: String) -> String {
@@ -1174,7 +1313,7 @@ enum PromptBuilder {
             case .quarrel:
                 hint += "刚吵过：数得软一点，顺手问气消了没，不编吵架内容。"
             case .testing:
-                hint += "他在连发试你：这条换个接法，开头不重复。"
+                hint += "他在连发：接住数字本身，每条换主题，不要每句都说他考你、试你。"
             case .low:
                 hint += "他情绪低：陪他慢慢数，语气轻。"
             case .calm, .affectionate:
@@ -1201,7 +1340,7 @@ enum PromptBuilder {
                 // expression — inventing a meal, a place, or
                 // anything he supposedly did is exactly the
                 // failure iuL caught ("怎么在编").
-                base = "他这条只发了一个表情「\(trimmed)」，没说任何事。回话的开头已经替你起好了，接着只能回应这个表情本身：问他怎么了、逗他一句都行，用问句不用断言。绝对不许编造他没说过的具体事件——吃什么、去哪了、发生了什么，一律不许无中生有；也不许重复上一句的开头。"
+                base = "他这条只发了一个表情「\(trimmed)」，没说任何事。回话的开头已经替你起好了，接着只能回应这个表情本身：按这个表情的意思接（🤔是想事情、👍是夸你、😮是惊讶、🙄是翻白眼、😴是困、🤫是让你小声、🫣是偷看），问他怎么了、逗他一句都行，用问句不用断言。绝对不许编造他没说过的具体事件——吃什么、去哪了、发生了什么，一律不许无中生有；不许把别的表情的意思安到这个表情上（👍不许回成皱眉想事情）；也不许重复上一句的开头和主题（上一句说过「试我/考我/皱眉」，这句就换个说法接）。"
             } else if kind == .selfRef {
                 // Self-reference pokes (0.3.3): the lead
                 // already aims at him; the hint keeps the
