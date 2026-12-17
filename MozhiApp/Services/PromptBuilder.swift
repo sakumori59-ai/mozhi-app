@@ -1173,8 +1173,7 @@ enum PromptBuilder {
             }
             return hint
         }
-        let kind = shortKind(for: trimmed, history: history)
-        if kind != nil {
+        if let kind = shortKind(for: trimmed, history: history) {
             // Matrix cells with their own steering win
             // over the kind default (0.3.6).
             if let ctx = contextHint(kind: kind, state: state, userText: trimmed) {
