@@ -13,6 +13,8 @@ struct MozhiApp: App {
     @StateObject private var songLibrary = SongLibrary.shared
     @StateObject private var coverService = CoverService.shared
     @StateObject private var coverModels = CoverModelStore.shared
+    @StateObject private var moodService = MoodService.shared
+    @StateObject private var syncService = SyncService.shared
     @StateObject private var theme = DayNightTheme()
 
     var body: some Scene {
@@ -29,12 +31,17 @@ struct MozhiApp: App {
                 .environmentObject(songLibrary)
                 .environmentObject(coverService)
                 .environmentObject(coverModels)
+                .environmentObject(moodService)
+                .environmentObject(syncService)
                 .environmentObject(theme)
                 .preferredColorScheme(theme.colorScheme)
                 .onAppear {
                     memoryPackStore.loadBundledPack()
                     chatStore.attach(memoryPack: memoryPackStore.pack)
                     reminderService.start()
+                    syncService.configure(packStore: memoryPackStore)
+                    syncService.syncOnLaunch()
+                    chatStore.warmupAndGreet()
                 }
                 .onChange(of: memoryPackStore.pack) { _, newPack in
                     // Hot-swap: an imported/synced pack takes effect
