@@ -10,6 +10,7 @@ struct MessageRow: View {
     @EnvironmentObject private var creationTools: CreationTools
     @EnvironmentObject private var songLibrary: SongLibrary
     @EnvironmentObject private var chatStore: ChatStore
+    @EnvironmentObject private var speechOutput: SpeechOutputService
     let message: ChatMessage
     /// Time labels merge within the same minute
     /// (usage-logic round): ChatView passes false
@@ -72,6 +73,14 @@ struct MessageRow: View {
                     UIPasteboard.general.string = message.text
                 } label: {
                     Label("复制", systemImage: "doc.on.doc")
+                }
+                Button {
+                    // Explicit tap reads this one aloud
+                    // even when auto-read is off (0.4.3:
+                    // the speaker key left the chat bar).
+                    speechOutput.speak(message.text, force: true)
+                } label: {
+                    Label("朗读这条", systemImage: "speaker.wave.2")
                 }
                 Button {
                     chatStore.regenerate(messageID: message.id)

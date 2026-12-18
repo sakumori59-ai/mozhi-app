@@ -3,21 +3,21 @@ import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Bottom input area (usage-logic round, Muse-app
-/// logic): multi-line field that grows with the
-/// draft, send lights only with content, attachments
-/// preview before sending (cancelable), hold-to-talk
-/// voice fills the draft on release and never
-/// auto-sends. Quick draw, browser （小电脑）, and
-/// web search keep their buttons.
+/// Bottom input area (0.4.3, Muse-style clean chat):
+/// only 「+」 attach, the multi-line field, voice,
+/// and send/stop stay resident. Everything else —
+/// camera, photos, files, voice dictation entry,
+/// web search — lives in the 「+」 panel. Drawing
+/// moved to the 创作 tab, the browser to 陪刷，
+/// files to 创作， read-aloud to Settings + long-press.
+/// Attachment preview (cancelable), hold-to-talk,
+/// and send-lighting logic are unchanged from 0.4.2.
 struct ComposerView: View {
     @EnvironmentObject private var theme: DayNightTheme
     @Binding var draft: String
     let isGenerating: Bool
     let onSend: () -> Void
     let onStop: () -> Void
-    let onQuickDraw: () -> Void
-    let onBrowserTap: () -> Void
     let onSearchTap: () -> Void
     let onPhotoSend: (UIImage, String) -> Void
     let onFileSend: (URL, String) -> Void
@@ -27,6 +27,9 @@ struct ComposerView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var pendingImage: UIImage?
     @State private var pendingFileURL: URL?
+    @State private var showAttachPanel = false
+    @State private var showPhotoPicker = false
+    @State private var showCamera = false
     @State private var showFileImporter = false
     @State private var holdStartedAt: Date?
 
@@ -45,49 +48,7 @@ struct ComposerView: View {
                 attachmentPreview
             }
             HStack(alignment: .bottom, spacing: 8) {
-                micButton
-
-                Button(action: onQuickDraw) {
-                    Image(systemName: "paintbrush")
-                        .font(.system(size: 18))
-                        .foregroundStyle(theme.accent)
-                        .frame(width: 36, height: 36)
-                }
-                .accessibilityLabel("让她画一张")
-
-                PhotosPicker(selection: $photoItem, matching: .images) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 18))
-                        .foregroundStyle(theme.accent)
-                        .frame(width: 36, height: 36)
-                }
-                .accessibilityLabel("发图片给她")
-
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 18))
-                        .foregroundStyle(theme.accent)
-                        .frame(width: 36, height: 36)
-                }
-                .accessibilityLabel("发文件给她")
-
-                Button(action: onBrowserTap) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 18))
-                        .foregroundStyle(theme.accent)
-                        .frame(width: 36, height: 36)
-                }
-                .accessibilityLabel("小电脑浏览器")
-
-                Button(action: onSearchTap) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 18))
-                        .foregroundStyle(theme.accent)
-                        .frame(width: 36, height: 36)
-                }
-                .accessibilityLabel("联网查证")
+                plusButton
 
                 TextField("和莫栀说话", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
@@ -97,6 +58,8 @@ struct ComposerView: View {
                     .overlay(RoundedRectangle(cornerRadius: 20).stroke(theme.border, lineWidth: 1))
                     .submitLabel(.send)
                     .onSubmit { if canSend { send() } }
+
+                micButton
 
                 if isGenerating {
                     Button(action: onStop) {
@@ -119,6 +82,21 @@ struct ComposerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(theme.background)
+        .sheet(isPresented: $showAttachPanel) {
+            attachPanel
+                .presentationDetents([.medium])
+        }
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $photoItem, matching: .images)
+        .sheet(isPresented: $showCamera) {
+            CameraPicker { image in
+                if let image {
+                    pendingImage = image
+                    pendingFileURL = nil
+                }
+            }
+            .ignoresSafeArea()
+        }
         .onChange(of: speechInput.transcript) { _, transcript in
             guard speechInput.isRecording || !transcript.isEmpty else { return }
             draft = draftBeforeRecording + transcript
@@ -128,8 +106,8 @@ struct ComposerView: View {
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
                    let image = UIImage(data: data) {
-                    // Preview first (usage-logic round):
-                    // nothing sends until he taps send.
+                    // Preview first: nothing sends
+                    // until he taps send.
                     pendingImage = image
                     pendingFileURL = nil
                 }
@@ -145,11 +123,89 @@ struct ComposerView: View {
         }
     }
 
-    /// Hold-to-talk (usage-logic round): press and
-    /// hold records, release stops and the words land
-    /// in the draft. A quick tap toggles the old
-    /// tap-to-start/tap-to-stop mode for longer
-    /// dictation.
+    /// The 「+」 key: opens the attachment panel.
+    private var plusButton: some View {
+        Button {
+            showAttachPanel = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .frame(width: 36, height: 36)
+                .background(theme.surface, in: Circle())
+                .overlay(Circle().stroke(theme.border, lineWidth: 1))
+        }
+        .accessibilityLabel("添加附件")
+    }
+
+    /// Muse-style attachment panel: camera, photo
+    /// library, files, voice dictation, web search.
+    /// Drawing and the browser are tabs now, not here.
+    private var attachPanel: some View {
+        NavigationStack {
+            List {
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    panelRow("拍照", icon: "camera") {
+                        showAttachPanel = false
+                        showCamera = true
+                    }
+                }
+                panelRow("相册图片", icon: "photo") {
+                    showAttachPanel = false
+                    showPhotoPicker = true
+                }
+                panelRow("文件", icon: "doc") {
+                    showAttachPanel = false
+                    showFileImporter = true
+                }
+                panelRow("语音输入", icon: "mic") {
+                    showAttachPanel = false
+                    startDictation()
+                }
+                panelRow("联网搜索", icon: "magnifyingglass") {
+                    showAttachPanel = false
+                    onSearchTap()
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("添加")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消") { showAttachPanel = false }
+                }
+            }
+        }
+    }
+
+    private func panelRow(_ title: String, icon: String,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 19))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 30)
+                Text(title)
+                    .foregroundStyle(theme.primaryText)
+                Spacer()
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    /// Panel voice entry: tap-mode dictation — words
+    /// fill the draft, never auto-send.
+    private func startDictation() {
+        guard !speechInput.isRecording else { return }
+        draftBeforeRecording = draft
+        Task { await speechInput.start() }
+    }
+
+    /// Hold-to-talk: press and hold records, release
+    /// stops and the words land in the draft. A quick
+    /// tap toggles tap-to-start/tap-to-stop mode for
+    /// longer dictation.
     private var micButton: some View {
         Image(systemName: speechInput.isRecording ? "mic.fill" : "mic")
             .font(.system(size: 18))
@@ -251,5 +307,47 @@ struct ComposerView: View {
             return
         }
         onSend()
+    }
+}
+
+/// Camera capture for the 「+」 panel. The shot
+/// lands in the same preview-then-send path as a
+/// library photo.
+private struct CameraPicker: UIViewControllerRepresentable {
+    let onPick: (UIImage?) -> Void
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController,
+                                context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate,
+                             UINavigationControllerDelegate {
+        let onPick: (UIImage?) -> Void
+
+        init(onPick: @escaping (UIImage?) -> Void) {
+            self.onPick = onPick
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            onPick(info[.originalImage] as? UIImage)
+            picker.dismiss(animated: true)
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onPick(nil)
+            picker.dismiss(animated: true)
+        }
     }
 }

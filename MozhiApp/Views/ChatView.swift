@@ -1,13 +1,16 @@
 import SwiftUI
 
-/// Chat page (usage-logic round, Muse-app logic):
-/// new messages auto-scroll only while iuL is at the
-/// bottom — reading history is never yanked away,
-/// a 回到底部 button appears instead. Earlier
-/// messages load in windows without a jump, the
-/// scroll position survives leaving and re-entering,
-/// same-minute timestamps merge, and day changes get
-/// a centered date divider.
+/// Chat page (0.4.3, Muse-style clean): the top
+/// bar is just back + title (small avatar), the
+/// composer is just 「+」/field/voice/send. Files
+/// moved to 创作， read-aloud to Settings +
+/// long-press, drawing to 创作， the browser to
+/// 陪刷 — nothing was removed, entries moved.
+/// Scroll behaviour from the usage-logic round is
+/// unchanged: new messages auto-scroll only while
+/// iuL is at the bottom, earlier messages load in
+/// windows without a jump, same-minute timestamps
+/// merge, day changes get a centered divider.
 struct ChatView: View {
     @EnvironmentObject private var chatStore: ChatStore
     @EnvironmentObject private var creationTools: CreationTools
@@ -15,13 +18,11 @@ struct ChatView: View {
     @EnvironmentObject private var songLibrary: SongLibrary
     @EnvironmentObject private var coverService: CoverService
     @EnvironmentObject private var theme: DayNightTheme
-    @EnvironmentObject private var speechOutput: SpeechOutputService
     @Binding var showBrowserPage: Bool
     /// URL a tapped search/citation link asks the browser to open.
     @Binding var browserInitialURL: String?
 
     @State private var showSearch = false
-    @State private var showFiles = false
     /// How many of the newest messages are rendered;
     /// grows when iuL scrolls to the top.
     @State private var visibleCount = 60
@@ -158,10 +159,6 @@ struct ChatView: View {
                              isGenerating: chatStore.isGenerating,
                              onSend: send,
                              onStop: { chatStore.stopGenerating() },
-                             onQuickDraw: {
-                                 chatStore.drawInChat(prompt: draftBinding.wrappedValue)
-                             },
-                             onBrowserTap: { showBrowserPage = true },
                              onSearchTap: { showSearch = true },
                              onPhotoSend: { image, caption in
                                  isAtBottom = true
@@ -175,23 +172,20 @@ struct ChatView: View {
         }
         .background(theme.background)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    showFiles = true
-                } label: {
-                    Image(systemName: "folder")
+            // Muse-style top bar: back (system) +
+            // small avatar and the conversation title.
+            // Files live in 创作， read-aloud in
+            // Settings and her messages' long-press.
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 8) {
+                    MozhiAvatar(size: 26)
+                    Text(chatStore.conversations
+                        .first { $0.id == conversationID }?.title ?? "莫栀")
+                        .font(.headline)
+                        .lineLimit(1)
                 }
-                .accessibilityLabel("我的文件")
-                Button {
-                    speechOutput.isEnabled.toggle()
-                } label: {
-                    Image(systemName: speechOutput.isEnabled
-                          ? "speaker.wave.2.fill" : "speaker.slash")
-                }
-                .accessibilityLabel(speechOutput.isEnabled ? "关掉朗读" : "打开朗读")
             }
         }
-        .sheet(isPresented: $showFiles) { FilesView() }
         // Citation links open in her browser, not Safari.
         .environment(\.openURL, OpenURLAction { url in
             browserInitialURL = url.absoluteString
