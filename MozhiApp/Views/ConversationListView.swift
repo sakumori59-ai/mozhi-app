@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Conversation list (0.4.2 + usage-logic round,
 /// Muse-app logic): pinned threads first, then most
@@ -20,6 +21,7 @@ struct ConversationListView: View {
     @State private var renaming: Conversation?
     @State private var renameText = ""
     @State private var deleting: Conversation?
+    @State private var showStatus = false
 
     private var visibleConversations: [Conversation] {
         searchText.trimmingCharacters(in: .whitespaces).isEmpty
@@ -83,8 +85,15 @@ struct ConversationListView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     // 0.4.3: title only up top, Muse-style;
                     // brain source lives in 设置/服务器.
+                    // 0.4.4: her avatar opens the status
+                    // page (iuL: 点开看她的状态页）.
                     HStack(spacing: 8) {
-                        MozhiAvatar(size: 30)
+                        Button {
+                            showStatus = true
+                        } label: {
+                            MozhiAvatar(size: 30)
+                        }
+                        .accessibilityLabel("看莫栀的状态")
                         Text("莫栀").font(.headline)
                     }
                 }
@@ -134,6 +143,9 @@ struct ConversationListView: View {
                 Button("算了", role: .cancel) { deleting = nil }
             } message: {
                 Text("「\(deleting?.title ?? "")」的聊天记录会一起删掉，找不回来。")
+            }
+            .sheet(isPresented: $showStatus) {
+                StatusView()
             }
             .onChange(of: reminderService.pendingTap) { _, tap in
                 // A greeting/reminder tap lands in its
@@ -226,20 +238,32 @@ struct ConversationListView: View {
     }
 }
 
-/// Her avatar: a gardenia-green disc with 栀 — the
-/// app's own mark, no borrowed artwork.
+/// Her avatar (0.4.4): the real candlelit portrait
+/// iuL picked (MozhiAvatarImage asset, circle-cropped
+/// here). If the asset ever fails to load, fall back
+/// to the gardenia-green 栀 disc — never a blank.
 struct MozhiAvatar: View {
     @EnvironmentObject private var theme: DayNightTheme
     var size: CGFloat = 36
 
     var body: some View {
-        ZStack {
-            Circle().fill(theme.accent.opacity(0.85))
-            Text("栀")
-                .font(.system(size: size * 0.5, weight: .semibold))
-                .foregroundStyle(.white)
+        Group {
+            if let portrait = UIImage(named: "MozhiAvatarImage") {
+                Image(uiImage: portrait)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else {
+                ZStack {
+                    Circle().fill(theme.accent.opacity(0.85))
+                    Text("栀")
+                        .font(.system(size: size * 0.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: size, height: size)
+            }
         }
-        .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 }

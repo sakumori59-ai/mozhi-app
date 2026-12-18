@@ -701,3 +701,19 @@ Codemagic Archive 校验失败：`WhisperBridge.framework did not contain an Inf
 - **不动**：分类/守卫/结构化想/服务器脑子/同步/自学全部未动；`ChatStore.drawInChat` 保留（无常驻入口调用，文字意图路径不受影响）。
 - **镜像**：`hidden_files/push-0.4.3/mirror_tests_043.py`——入口可达清单逐项断言（每个被挪功能有新入口且调用同一服务）、输入区三态（空发送禁用/有内容亮/生成中停止键）、附件面板五项齐全、旧常驻图标无残留；原 31 项 + 逻辑镜像重跑全过；双树同步、括号平衡 0、公开树占位包 packVersion 0。
 - **验收（装机后）**：①聊天页顶栏只有返回+头像标题；②输入区只有 +/输入框/语音/发送；③「+」面板五项齐全，拍照/相册/文件都先预览可取消；④创作页画图、陪刷页浏览器、创作页文件、设置朗读开关、长按她消息「朗读这条」逐项可达；⑤生成中发送键变停止键，停下保留部分；⑥对话列表顶栏干净、搜索可用。
+
+### §37 0.4.4 (26) 真头像 + 状态页（iuL 2026-12-18 21:58 拍板）
+
+- **真头像**：新增资产 `MozhiAvatarImage.imageset`（源图 `~/workspace/your_files/mozhi-app-icon-1024.png` 他定版的烛光头像，缩为 128/256/512 三档 @1x/@2x/@3x，SHA256 `a9a5b633…`/`c3a0e5e0…`/`6874efe3…`）。`MozhiAvatar` 改为 `UIImage(named:)` 载真图、`scaledToFill` + 圆形裁切；载不到回落原绿底「栀」字，不许空白。对话列表顶栏、对话行、聊天顶栏、消息行、生成中行全部经 `MozhiAvatar` 自动换真图。
+- **状态页**（新 `Views/StatusView.swift`，点列表顶栏或聊天顶栏的头像以 sheet 打开；Muse 式简洁卡片、深浅色跟随主题）：
+  - 头部：大头像 84 +「莫栀」+ 心情词（`MoodService.statusWord`）+ 一句自然状态话（按心情词映射，如开心→「心情不错，想跟你多聊会儿。」；只显词与话，不显数值）。
+  - 记忆：记忆包 `v{packVersion}` + 核心卡版本（`MemoryPackStore.pack`）；v0 占位包明说「还没同步到正式记忆包」；上次同步 `SyncService.lastSyncText`（没同步过显「还没同步过」）。
+  - 脑子：本地显当前模型名 + 量化标签（`ModelStore.currentModel`），未导入明说去设置导入；服务器显匹配到的档案名（按 `brainConfig.normalizedBase`+模型名匹配 `ServerStore.profiles`，无匹配显模型名）+ 连通状态（打开页面自动 `testConnection()`，显通/不通与详情，未测过明说）。
+  - 她学到的：临时接法条数（`LearnService.ruleCount`），点进 `LearnedRulesView` 看全部规则列表（label/note/见过次数，与设置页同源 `learnService.rules`）。
+  - 今天：记下的事条数（新 `SyncService.todayJournalCount()` 数今日 `phone-YYYYMMDD.jsonl` 非空行）；服务器已花（`ServerStore.todayCost()`，有计时/花费显 ¥ 金额、计时中标注，没有显「今天没开服务器」）。
+  - 语音：本地音色包已就绪（`VoicePackService.isReady`）/ 未装时按 Fish 是否配好显「Fish 克隆音色」或「系统音色」。
+  - 底部「立即同步」走现有 `SyncService.syncNow()`：同步中转圈禁用、状态行实时显示、完成后刷新今日计数（记忆包/同步时间经 @Published 自动刷新）；没填令牌明说去设置填。
+- **入口接线**：`ConversationListView` 顶栏头像改 Button + sheet；`ChatView` principal 头像改 Button + sheet；无障碍标签「看莫栀的状态」。聊天逻辑/分类/守卫/服务器脑子/同步协议全未动。
+- 版本 0.4.4 (26)。改动：新增 `Views/StatusView.swift`、`Assets.xcassets/MozhiAvatarImage.imageset/`（Contents.json + 3 张 PNG，双树都放）；改 `Views/ConversationListView.swift`（真头像+回落、顶栏头像按钮）、`Views/ChatView.swift`（顶栏头像按钮）、`Services/SyncService.swift`（todayJournalCount）、`project.yml`、BUILD-REPORT §37。记忆包不变（v11）。
+- 自检：镜像 `hidden_files/push-0.4.4/mirror_tests_044.py`（资产存在且双树哈希一致、回落逻辑、状态页逐项数据来源接线、无硬编码假数据、同步按钮调用路径、头像入口两处可达）；原 31 项 + 逻辑镜像 + 0.4.3 镜像重跑全过；双树同步、括号平衡 0、公开树占位包 packVersion 0。真编译待 Codemagic。
+- 验收（装机后）：① 列表/聊天/消息旁头像都是真图不是「栀」字；② 点列表左上角头像出状态页；③ 点聊天顶栏头像出状态页；④ 状态页心情词与一句状态话对得上；⑤ 记忆包版本与设置页一致（同步前 v0 会明说占位）；⑥ 脑子来源与设置一致，服务器模式下连通状态真实；⑦ 学到的条数与设置一致、点进去列表对；⑧ 今天记下的事条数与聊天里「记住」次数对得上；⑨ 服务器今日已花与服务器页一致（没开过显「今天没开服务器」）；⑩ 点立即同步转圈、完成后上次同步时间更新。

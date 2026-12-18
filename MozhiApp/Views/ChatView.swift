@@ -23,6 +23,7 @@ struct ChatView: View {
     @Binding var browserInitialURL: String?
 
     @State private var showSearch = false
+    @State private var showStatus = false
     /// How many of the newest messages are rendered;
     /// grows when iuL scrolls to the top.
     @State private var visibleCount = 60
@@ -178,7 +179,14 @@ struct ChatView: View {
             // Settings and her messages' long-press.
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
-                    MozhiAvatar(size: 26)
+                    // 0.4.4: tapping her avatar opens
+                    // the status page.
+                    Button {
+                        showStatus = true
+                    } label: {
+                        MozhiAvatar(size: 26)
+                    }
+                    .accessibilityLabel("看莫栀的状态")
                     Text(chatStore.conversations
                         .first { $0.id == conversationID }?.title ?? "莫栀")
                         .font(.headline)
@@ -211,6 +219,9 @@ struct ChatView: View {
                   secondaryButton: .cancel(Text("不要")) {
                       reminderService.rejectPendingReminder()
                   })
+        }
+        .sheet(isPresented: $showStatus) {
+            StatusView()
         }
         .sheet(isPresented: $showSearch) {
             SearchView { url in

@@ -198,6 +198,20 @@ final class SyncService: ObservableObject {
         return String(lines.joined(separator: "\n").prefix(600))
     }
 
+    /// How many moments she journaled today (0.4.4
+    /// status page): non-empty lines in today's
+    /// phone journal file. No file yet = 0.
+    func todayJournalCount() -> Int {
+        let url = journalDirectory
+            .appendingPathComponent(journalFileName())
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return 0
+        }
+        return text.split(separator: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .count
+    }
+
     private func appendJournal(_ entry: JournalEntry) {
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(entry),
