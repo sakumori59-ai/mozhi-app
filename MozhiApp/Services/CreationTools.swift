@@ -297,13 +297,14 @@ final class CreationTools: ObservableObject, CreationTooling {
     /// chat-YYYYMMDD-HHmm.md. His explicit request is
     /// the approval, so this writes directly (no
     /// confirmation sheet) and lands as a file card.
-    func writeExport(content: String, now: Date = Date()) throws -> CreatedFile {
+    func writeExport(content: String, now: Date = Date(),
+                     namePrefix: String = "chat") throws -> CreatedFile {
         let fm = FileManager.default
         try fm.createDirectory(at: exportsDirectory, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmm"
-        let base = "chat-\(formatter.string(from: now))"
+        let base = "\(namePrefix)-\(formatter.string(from: now))"
         var name = "\(base).md"
         var suffix = 2
         while fm.fileExists(atPath: exportsDirectory.appendingPathComponent(name).path) {

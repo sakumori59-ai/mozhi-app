@@ -32,6 +32,9 @@ struct BrowserView: View {
     @EnvironmentObject private var chatStore: ChatStore
     /// Opened from a tapped search/citation link; nil = home.
     var initialURL: String? = nil
+    /// Tab-hosted close (0.4.2): switches back to the
+    /// chat tab. Nil keeps the sheet dismiss.
+    var onClose: (() -> Void)? = nil
 
     @StateObject private var tool = BrowserTool()
     @StateObject private var visionService = VisionService.shared
@@ -212,7 +215,7 @@ struct BrowserView: View {
             }
             .accessibilityLabel("打开")
 
-            Button { dismiss() } label: {
+            Button { if let onClose { onClose() } else { dismiss() } } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 24))
                     .foregroundStyle(theme.secondaryText)

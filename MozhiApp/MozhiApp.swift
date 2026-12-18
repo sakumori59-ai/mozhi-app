@@ -16,6 +16,8 @@ struct MozhiApp: App {
     @StateObject private var moodService = MoodService.shared
     @StateObject private var syncService = SyncService.shared
     @StateObject private var theme = DayNightTheme()
+    @StateObject private var serverBrain = ServerBrainService.shared
+    @StateObject private var serverStore = ServerStore.shared
 
     var body: some Scene {
         WindowGroup {
@@ -34,6 +36,8 @@ struct MozhiApp: App {
                 .environmentObject(moodService)
                 .environmentObject(syncService)
                 .environmentObject(theme)
+                .environmentObject(serverBrain)
+                .environmentObject(serverStore)
                 .preferredColorScheme(theme.colorScheme)
                 .onAppear {
                     memoryPackStore.loadBundledPack()

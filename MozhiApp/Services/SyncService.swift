@@ -25,6 +25,13 @@ final class SyncService: ObservableObject {
     @Published private(set) var statusLine: String = "同步还没跑过"
     @Published private(set) var hasToken = false
 
+    /// Fired with a plain-words line when a sync
+    /// actually changed something (usage-logic
+    /// round): ChatStore shows it as a centered
+    /// system line in the thread. Quiet syncs stay
+    /// quiet.
+    var onNotice: ((String) -> Void)?
+
     private weak var packStore: MemoryPackStore?
     private let repoOwner = "sakumori59-ai"
     private let repoName = "mozhi-phone"
@@ -87,6 +94,9 @@ final class SyncService: ObservableObject {
             lastSyncAt = Date()
             UserDefaults.standard.set(lastSyncAt!.timeIntervalSince1970, forKey: lastSyncKey)
             statusLine = notes.isEmpty ? "已是最新，同步完成" : notes.joined(separator: "；")
+            if !notes.isEmpty {
+                onNotice?("同步完成：" + notes.joined(separator: "；"))
+            }
         } catch {
             statusLine = "这次同步没成（\(error.localizedDescription)），下次打开再试"
         }

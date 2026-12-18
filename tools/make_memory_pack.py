@@ -45,11 +45,11 @@ CORE_CARD_VERSION = "v6.8"
 EXAMPLES_VERSION = "v8.2"
 
 FACT_CARD_PHONE = FILES / "local-fact-card-v67-phone.md"
-CORE_CARD_PHONE = FILES / "local-core-card-v77-phone.md"
-EXAMPLES_PHONE = FILES / "mozhi-example-dialogues-v810-phone.md"
+CORE_CARD_PHONE = FILES / "local-core-card-v78-phone.md"
+EXAMPLES_PHONE = FILES / "mozhi-example-dialogues-v811-phone.md"
 FACT_CARD_VERSION_PHONE = "v6.7-phone"
-CORE_CARD_VERSION_PHONE = "v7.7-phone"
-EXAMPLES_VERSION_PHONE = "v8.10-phone"
+CORE_CARD_VERSION_PHONE = "v7.8-phone"
+EXAMPLES_VERSION_PHONE = "v8.11-phone"
 
 # Persona excerpts are capped so the 4B model's 8192-token context
 # keeps room for examples + history. The fact/core cards carry the

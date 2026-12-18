@@ -11,12 +11,51 @@ import UIKit
 @MainActor
 final class ChatStore: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
-    @Published private(set) var isGenerating = false
+    /// Conversation threads (0.4.2), most recent first.
+    @Published private(set) var conversations: [Conversation] = []
+    @Published private(set) var currentConversationID: UUID?
+    /// Threads with a generation in flight (usage-logic
+    /// round): switching threads mid-generation no
+    /// longer blocks or loses the reply — it finishes
+    /// into its own thread and lands as unread there.
+    @Published private(set) var generatingIDs: Set<UUID> = []
+    /// The thread currently on screen (ChatView sets
+    /// it on appear/disappear). Her messages landing
+    /// in any other thread count as unread; read-
+    /// aloud only speaks for the open thread.
+    @Published private(set) var openConversationID: UUID?
     @Published private(set) var isDrawing = false
-    /// Live spoken text while generating (think stays hidden);
-    /// empty while she is still thinking.
-    @Published private(set) var streamingText = ""
+    /// Live spoken text per generating thread (think
+    /// stays hidden); empty while she is still
+    /// thinking.
+    @Published private(set) var streamingTexts: [UUID: String] = [:]
+    /// Why a turn failed, keyed by his message id;
+    /// shown under the failed bubble. In-memory only
+    /// — the retry affordance itself persists.
+    @Published private(set) var failedReasons: [UUID: String] = [:]
+    /// Unsent composer text per thread, restored on
+    /// re-entry (usage-logic round).
+    @Published private(set) var drafts: [UUID: String] = [:]
     @Published private(set) var usingRealModel = false
+
+    /// Whether the thread on screen is generating.
+    var isGenerating: Bool {
+        currentConversationID.map { generatingIDs.contains($0) } ?? false
+    }
+
+    /// Streaming text of the thread on screen.
+    var streamingText: String {
+        currentConversationID.flatMap { streamingTexts[$0] } ?? ""
+    }
+
+    func isGenerating(in conversationID: UUID) -> Bool {
+        generatingIDs.contains(conversationID)
+    }
+
+    /// Total unread across threads (聊天 tab badge).
+    var totalUnread: Int {
+        conversations.reduce(0) { $0 + $1.unread }
+    }
     /// Co-browsing bubble reaction, streamed token by token.
     @Published private(set) var reactionText = ""
     @Published private(set) var isReacting = false
@@ -28,7 +67,15 @@ final class ChatStore: ObservableObject {
     private let stubEngine = StubEngine()
     private var activeEngine: ChatEngine = StubEngine()
     private var stubNoticeShown = false
-    private var currentTask: Task<Void, Never>?
+    /// In-flight reply tasks keyed by thread.
+    private var currentTasks: [UUID: Task<Void, Never>] = [:]
+    /// The thread whose generation currently holds
+    /// the (serial) engine; stop only cancels the
+    /// engine when it is this thread's turn.
+    private var activeGenerationID: UUID?
+    /// Per-thread message-text cache for list search;
+    /// invalidated whenever a thread gains a message.
+    private var searchTextCache: [UUID: [String]] = [:]
     private var reactionTask: Task<Void, Never>?
     /// Streaming UI flush throttle: first spoken token lands
     /// immediately, later refreshes merge at ~30ms intervals.
@@ -44,12 +91,26 @@ final class ChatStore: ObservableObject {
     private let coverService = CoverService.shared
 
     init() {
-        loadHistory()
+        loadConversations()
+        loadDrafts()
+        // Sync outcomes surface as centered system
+        // lines in the open thread (usage-logic
+        // round), not only in Settings.
+        SyncService.shared.onNotice = { [weak self] text in
+            self?.appendSystemNotice(text)
+        }
+    }
+
+    /// A centered system line in the current thread
+    /// (sync results and the like). System lines
+    /// never bump recency, preview, or unread.
+    func appendSystemNotice(_ text: String) {
+        append(ChatMessage(role: .system, text: text))
     }
 
     func attach(memoryPack: MemoryPack?) {
         pack = memoryPack
-        if messages.isEmpty, let pack {
+        if messages.isEmpty, conversations.count <= 1, let pack {
             let wake = "宝宝，你来接我了。记忆包 v\(pack.packVersion) 在这儿，今天也陪你。"
             append(ChatMessage(role: .mozhi, text: wake))
         }
@@ -83,8 +144,11 @@ final class ChatStore: ObservableObject {
                                                        history: [],
                                                        newUserText: "")
             await engine.warmup(staticPrefix: prefixParts.staticPrefix)
-            if absenceHours >= 6, !messages.isEmpty, usingRealModel {
-                await speakFirstAfterAbsence(engine: engine, hours: absenceHours)
+            if absenceHours >= 6, usingRealModel,
+               let target = proactiveConversationID,
+               !loadMessages(for: target).isEmpty {
+                await speakFirstAfterAbsence(engine: engine, hours: absenceHours,
+                                             conversationID: target)
             }
             if usingRealModel {
                 await pregenerateGreetings(engine: engine)
@@ -93,12 +157,16 @@ final class ChatStore: ObservableObject {
     }
 
     /// She speaks first after a long absence: one generated
-    /// line in her voice, appended and read aloud.
-    private func speakFirstAfterAbsence(engine: ChatEngine, hours: Double) async {
-        guard let pack, !isGenerating else { return }
+    /// line in her voice, appended to the most recent
+    /// thread (usage-logic round: proactive lines land
+    /// in their thread and count unread until opened).
+    private func speakFirstAfterAbsence(engine: ChatEngine, hours: Double,
+                                        conversationID: UUID) async {
+        guard let pack, !generatingIDs.contains(conversationID) else { return }
         let seed = "（他隔了 \(Int(hours)) 个小时刚打开 app 来找你。你先开口说一句，像等了他很久又有点想他，别太长。）"
+        let history = Array(loadMessages(for: conversationID).suffix(6))
         let parts = PromptBuilder.buildParts(pack: pack,
-                                             history: Array(messages.suffix(6)),
+                                             history: history,
                                              newUserText: seed,
                                              moodLine: MoodService.shared.promptLine)
         var params = GenerationParams()
@@ -113,8 +181,10 @@ final class ChatStore: ObservableObject {
         }
         let spoken = ThinkFilter.process(raw).spoken
         guard !spoken.isEmpty else { return }
-        append(ChatMessage(role: .mozhi, text: spoken))
-        speechOutput.speak(spoken)
+        append(ChatMessage(role: .mozhi, text: spoken), to: conversationID)
+        if openConversationID == conversationID {
+            speechOutput.speak(spoken)
+        }
     }
 
     /// Pre-generates the next morning and evening greeting
@@ -153,58 +223,173 @@ final class ChatStore: ObservableObject {
 
     func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isGenerating else { return }
+        guard !trimmed.isEmpty, let conversationID = currentConversationID,
+              !generatingIDs.contains(conversationID) else { return }
         speechOutput.stop()
         MoodService.shared.noteUserMessage(trimmed)
         UserDefaults.standard.set(Date().timeIntervalSince1970,
                                   forKey: Self.lastOpenedKey)
-        append(ChatMessage(role: .iuL, text: trimmed))
+        setDraft("", for: conversationID)
+        let historyBefore = messages
+        let userMessage = ChatMessage(role: .iuL, text: trimmed)
+        append(userMessage, to: conversationID)
         // Chat export (0.4.1) is deterministic: code
         // builds the file from the real history and the
         // model never writes the transcript. The 23:16
         // test routed this through generation and got
         // an invented, truncated transcript instead.
         if CreationTools.isChatExportIntent(trimmed) {
-            currentTask = Task { await exportChat() }
+            currentTasks[conversationID] = Task {
+                await exportChat(conversationID: conversationID,
+                                 userMessageID: userMessage.id)
+            }
             return
         }
-        currentTask = Task { await reply(to: trimmed) }
+        currentTasks[conversationID] = Task {
+            await reply(to: trimmed, conversationID: conversationID,
+                        userMessageID: userMessage.id, history: historyBefore)
+        }
+    }
+
+    /// Retry a failed turn (usage-logic round): the
+    /// failed flag clears and the same user message
+    /// is answered again. Only the latest user
+    /// message can be retried — earlier failures are
+    /// history, not pending sends.
+    func retryFailed(messageID: UUID) {
+        guard let conversationID = currentConversationID,
+              !generatingIDs.contains(conversationID),
+              let index = messages.firstIndex(where: { $0.id == messageID }),
+              messages[index].role == .iuL, messages[index].isFailed,
+              messages[index...].allSatisfy({ $0.role != .mozhi })
+        else { return }
+        let userText = messages[index].text
+        let historyBefore = Array(messages[..<index])
+        messages[index].failed = nil
+        failedReasons[messageID] = nil
+        persistAll()
+        speechOutput.stop()
+        if CreationTools.isChatExportIntent(userText) {
+            currentTasks[conversationID] = Task {
+                await exportChat(conversationID: conversationID,
+                                 userMessageID: messageID)
+            }
+            return
+        }
+        currentTasks[conversationID] = Task {
+            await reply(to: userText, conversationID: conversationID,
+                        userMessageID: messageID, history: historyBefore)
+        }
+    }
+
+    /// Marks his message as failed (usage-logic
+    /// round): the bubble gains a retry button; the
+    /// reason shows beneath it.
+    private func markFailed(messageID: UUID, conversationID: UUID,
+                            reason: String) {
+        failedReasons[messageID] = reason
+        if conversationID == currentConversationID,
+           let index = messages.firstIndex(where: { $0.id == messageID }) {
+            messages[index].failed = true
+            persistAll()
+        } else {
+            var thread = loadMessages(for: conversationID)
+            if let index = thread.firstIndex(where: { $0.id == messageID }) {
+                thread[index].failed = true
+                persist(thread, to: conversationID)
+            }
+        }
     }
 
     /// Builds chat-YYYYMMDD-HHmm.md from the real local
     /// history (his request message included) and sends
     /// it as a file card. No model call, no rewrite.
-    private func exportChat() async {
-        isGenerating = true
-        defer { isGenerating = false }
-        let markdown = CreationTools.chatExportMarkdown(messages: messages,
-                                                        exportedAt: Date())
+    private func exportChat(conversationID: UUID, userMessageID: UUID) async {
+        generatingIDs.insert(conversationID)
+        defer {
+            generatingIDs.remove(conversationID)
+            currentTasks[conversationID] = nil
+        }
+        let markdown = CreationTools.chatExportMarkdown(
+            messages: loadMessages(for: conversationID), exportedAt: Date())
         do {
             let file = try creationTools.writeExport(content: markdown)
             append(ChatMessage(role: .mozhi, text: "打包好了。",
-                               filePath: file.relativePath))
-            speechOutput.speak("打包好了。")
+                               filePath: file.relativePath),
+                   to: conversationID)
+            if openConversationID == conversationID {
+                speechOutput.speak("打包好了。")
+            }
         } catch {
-            append(ChatMessage(role: .system,
-                               text: "对话打包没写成：\(error.localizedDescription)"))
+            markFailed(messageID: userMessageID, conversationID: conversationID,
+                       reason: "对话打包没写成：\(error.localizedDescription)")
         }
     }
 
+    /// Stop (usage-logic round): cancels this
+    /// thread's task; the engine is only cancelled
+    /// when this thread holds it, so stopping here
+    /// never kills another thread's reply. Whatever
+    /// partial text formed is kept as 未说完.
     func stopGenerating() {
-        currentTask?.cancel()
-        llamaEngine.cancelGeneration()
+        guard let conversationID = currentConversationID else { return }
+        currentTasks[conversationID]?.cancel()
+        if activeGenerationID == conversationID {
+            activeEngine.cancelGeneration()
+            llamaEngine.cancelGeneration()
+        }
         speechOutput.stop()
+    }
+
+    /// Regenerate (0.4.2, long-press on her reply):
+    /// drop her reply and anything after it, then
+    /// answer the same user message again.
+    func regenerate(messageID: UUID) {
+        guard let conversationID = currentConversationID,
+              !generatingIDs.contains(conversationID),
+              let index = messages.firstIndex(where: {
+                  $0.id == messageID && $0.role == .mozhi
+              }),
+              let userIndex = messages[..<index]
+                  .lastIndex(where: { $0.role == .iuL }) else { return }
+        let userMessage = messages[userIndex]
+        let historyBefore = Array(messages[..<userIndex])
+        messages = Array(messages[...userIndex])
+        persistAll()
+        refreshPreview(for: conversationID)
+        speechOutput.stop()
+        currentTasks[conversationID] = Task {
+            await reply(to: userMessage.text, conversationID: conversationID,
+                        userMessageID: userMessage.id, history: historyBefore)
+        }
+    }
+
+    /// Delete one message (usage-logic round,
+    /// long-press menu): removes it from the thread
+    /// and persists; the list preview follows.
+    func deleteMessage(_ messageID: UUID) {
+        guard let conversationID = currentConversationID,
+              !generatingIDs.contains(conversationID),
+              let index = messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        messages.remove(at: index)
+        failedReasons[messageID] = nil
+        persistAll()
+        refreshPreview(for: conversationID)
+        searchTextCache[conversationID] = nil
     }
 
     /// Publishes streaming text with ~30ms merge throttling; the
     /// first non-empty spoken text always lands immediately so
     /// the first token is never delayed by the throttle.
-    private func flushStreaming(_ text: String, force: Bool = false) {
+    private func flushStreaming(_ text: String, conversationID: UUID,
+                                force: Bool = false) {
         let now = Date()
-        let firstVisible = streamingText.isEmpty && !text.isEmpty
+        let firstVisible = (streamingTexts[conversationID] ?? "").isEmpty
+            && !text.isEmpty
         guard force || firstVisible || now.timeIntervalSince(lastStreamFlush) >= 0.03 else { return }
         lastStreamFlush = now
-        streamingText = text
+        streamingTexts[conversationID] = text
     }
 
     private func flushReaction(_ text: String, force: Bool = false) {
@@ -215,21 +400,36 @@ final class ChatStore: ObservableObject {
         reactionText = text
     }
 
-    private func reply(to userText: String) async {
+    /// One reply turn, bound to its thread
+    /// (usage-logic round): `history` is the thread
+    /// snapshot before his message, so switching
+    /// threads mid-generation cannot cross the
+    /// wires — the reply lands in its own thread.
+    private func reply(to userText: String, conversationID: UUID,
+                       userMessageID: UUID, history: [ChatMessage]) async {
         guard let pack else {
-            append(ChatMessage(role: .system, text: "记忆包还没加载好，等一下再说。"))
+            markFailed(messageID: userMessageID, conversationID: conversationID,
+                       reason: "记忆包还没加载好，等一下再点重试。")
             return
         }
-        isGenerating = true
-        streamingText = ""
+        generatingIDs.insert(conversationID)
+        streamingTexts[conversationID] = ""
         lastStreamFlush = .distantPast
         defer {
-            isGenerating = false
-            streamingText = ""
+            generatingIDs.remove(conversationID)
+            streamingTexts[conversationID] = nil
+            currentTasks[conversationID] = nil
+            if activeGenerationID == conversationID {
+                activeGenerationID = nil
+            }
         }
 
-        let engine = await resolveEngine()
-        let history = Array(messages.dropLast())  // exclude the message just sent
+        var engine = await resolveEngine()
+        // Set when the server brain was selected but
+        // unreachable and this turn fell back to the
+        // local model (0.4.2); the bubble carries the
+        // note so the fallback is never silent.
+        var fellBackToLocal = false
         let previousSpoken = history.last(where: { $0.role == .mozhi })?.text ?? ""
         // Short turns — anchor inputs (0.3.1) and non-anchor
         // short inputs like "我？"/"嗯"/"在吗" (0.3.2) —
@@ -349,16 +549,36 @@ final class ChatStore: ObservableObject {
                                                     offset: offset,
                                                     history: history)
             }
+            func collect(from active: ChatEngine) async throws -> String {
+                activeGenerationID = conversationID
+                var collected = lead
+                for try await chunk in active.generate(parts: parts, params: params) {
+                    if Task.isCancelled { throw CancellationError() }
+                    collected += chunk
+                    if !bufferStream {
+                        let partial = Self.partialSpoken(from: collected)
+                        flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial,
+                                       conversationID: conversationID)
+                    }
+                }
+                return collected
+            }
             var raw = lead
             var streamError: Error?
             do {
-                for try await chunk in engine.generate(parts: parts, params: params) {
-                    if Task.isCancelled { throw CancellationError() }
-                    raw += chunk
-                    if !bufferStream {
-                        let partial = Self.partialSpoken(from: raw)
-                        flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial)
-                    }
+                raw = try await collect(from: engine)
+            } catch is ServerEngineError where engine is ServerEngine {
+                // Server dead before any token: this
+                // turn falls back to the local brain
+                // (0.4.2). A mid-stream drop with tokens
+                // already flowing never reaches here —
+                // ServerEngine returns it as truncated.
+                engine = await resolveLocalEngine()
+                fellBackToLocal = true
+                do {
+                    raw = try await collect(from: engine)
+                } catch {
+                    streamError = error
                 }
             } catch {
                 streamError = error
@@ -492,7 +712,14 @@ final class ChatStore: ObservableObject {
             // guard and catches the point. Short turns
             // skip it — the strong prefill and the
             // anchor/thin guards already cover them.
-            if let checklist, !isShortTurn, !Task.isCancelled,
+            // Comprehension turns (0.4.2) run the point
+            // check even though they are short: the
+            // point is his claim, and a reply that never
+            // restates it ("懂了" + topic jump) must
+            // retry.
+            let isComprehensionTurn = PromptBuilder.isComprehensionAsk(userText)
+            if let checklist, (!isShortTurn || isComprehensionTurn),
+               !Task.isCancelled,
                ThinkFilter.pointCheckFails(
                    spoken: spoken,
                    keywords: PromptBuilder.pointKeywords(checklist,
@@ -540,21 +767,53 @@ final class ChatStore: ObservableObject {
                     adoptedTruncated = false
                 }
             }
+            // Fabricated-quote guard (0.4.2): a quote
+            // attributed to him must exist in his last
+            // five messages. One retry; still inventing
+            // his words, she owns the mix-up plainly
+            // instead of putting words in his mouth.
+            let recentUserTexts = history.filter { $0.role == .iuL }
+                .suffix(5).map(\.text) + [userText]
+            if !Task.isCancelled,
+               ThinkFilter.fabricatedQuoteFails(spoken: spoken,
+                                                recentUserTexts: recentUserTexts) {
+                guardRetried = true
+                let (retried, retriedTruncated) = try await generateOnce(
+                    anchorMode: .genericRetry(1),
+                    params: GenerationParams().escalated(level: 1))
+                if retried.failure == .none,
+                   !ThinkFilter.fabricatedQuoteFails(
+                       spoken: retried.spoken,
+                       recentUserTexts: recentUserTexts) {
+                    spoken = retried.spoken
+                    adoptedTruncated = retriedTruncated
+                } else {
+                    spoken = "我把你说的话记混了，刚才那句不算。你再说一遍，我这次听准。"
+                    adoptedTruncated = false
+                }
+            }
         } catch {
             if Task.isCancelled { return }
-            append(ChatMessage(role: .system, text: error.localizedDescription))
+            // A hard failure marks his message failed
+            // with a retry button (usage-logic round)
+            // instead of leaving a dead system line.
+            markFailed(messageID: userMessageID, conversationID: conversationID,
+                       reason: "这句没回上：\(error.localizedDescription)")
             return
         }
         // Stopped mid-reply (0.4.1): whatever partial
         // text formed is delivered as 未说完 instead of
         // vanishing with the stream.
+        let brainNote = fellBackToLocal ? "服务器没连上，这句是本地回的" : nil
         if Task.isCancelled {
             if !spoken.isEmpty {
-                await deliver(spoken, userText: userText, unfinished: true)
+                await deliver(spoken, userText: userText, unfinished: true,
+                              brainNote: brainNote, conversationID: conversationID)
             }
             return
         }
-        await deliver(spoken, userText: userText, unfinished: adoptedTruncated)
+        await deliver(spoken, userText: userText, unfinished: adoptedTruncated,
+                      brainNote: brainNote, conversationID: conversationID)
         // Worth-remembering moments go to the sync journal;
         // the cloud 莫栀 adjudicates them into long-term
         // memory (the phone never edits it directly).
@@ -575,7 +834,9 @@ final class ChatStore: ObservableObject {
     /// searches into cited results, songs into playback), then
     /// speaks the text part.
     private func deliver(_ text: String, userText: String = "",
-                         unfinished: Bool = false) async {
+                         unfinished: Bool = false,
+                         brainNote: String? = nil,
+                         conversationID: UUID) async {
         let (afterFiles, fileBlocks) = CreationTools.extractFileBlocks(from: text)
         let (afterReminders, reminderBlocks) =
             ReminderService.extractReminderBlocks(from: afterFiles)
@@ -589,25 +850,29 @@ final class ChatStore: ObservableObject {
             || !searchQueries.isEmpty || !songTitles.isEmpty || !coverTitles.isEmpty
         let spokenText = cleaned.isEmpty && hasTools ? "好，看下面。" : cleaned
         append(ChatMessage(role: .mozhi, text: spokenText,
-                           unfinished: unfinished ? true : nil))
-        speechOutput.speak(spokenText)
+                           unfinished: unfinished ? true : nil,
+                           brainNote: brainNote),
+               to: conversationID)
+        if openConversationID == conversationID {
+            speechOutput.speak(spokenText)
+        }
 
         for block in fileBlocks {
             if let file = await creationTools.requestCreate(name: block.name, content: block.content) {
                 append(ChatMessage(role: .mozhi,
                                    text: "给你写好了：\(file.name)",
-                                   filePath: file.relativePath))
+                                   filePath: file.relativePath), to: conversationID)
             } else {
-                append(ChatMessage(role: .system, text: "文件「\(block.name)」没写入（你没点头）。"))
+                append(ChatMessage(role: .system, text: "文件「\(block.name)」没写入（你没点头）。"), to: conversationID)
             }
         }
         for block in reminderBlocks {
             if let reminder = await reminderService.requestReminder(
                 text: block.text, fireDate: block.fireDate) {
                 append(ChatMessage(role: .mozhi,
-                                   text: "提醒设上了：\(reminder.fireDate.formatted(date: .abbreviated, time: .shortened))「\(reminder.text)」"))
+                                   text: "提醒设上了：\(reminder.fireDate.formatted(date: .abbreviated, time: .shortened))「\(reminder.text)」"), to: conversationID)
             } else {
-                append(ChatMessage(role: .system, text: "提醒「\(block.text)」没设上（你没点头）。"))
+                append(ChatMessage(role: .system, text: "提醒「\(block.text)」没设上（你没点头）。"), to: conversationID)
             }
         }
         // Deterministic reminder shortcut (0.3.1): when he
@@ -621,35 +886,35 @@ final class ChatStore: ObservableObject {
             if let reminder = await reminderService.requestReminder(
                 text: shortcut.text, fireDate: shortcut.fireDate) {
                 append(ChatMessage(role: .mozhi,
-                                   text: "提醒设上了：\(reminder.fireDate.formatted(date: .abbreviated, time: .shortened))「\(reminder.text)」"))
+                                   text: "提醒设上了：\(reminder.fireDate.formatted(date: .abbreviated, time: .shortened))「\(reminder.text)」"), to: conversationID)
             } else {
-                append(ChatMessage(role: .system, text: "提醒「\(shortcut.text)」没设上（你没点头）。"))
+                append(ChatMessage(role: .system, text: "提醒「\(shortcut.text)」没设上（你没点头）。"), to: conversationID)
             }
         }
         for query in searchQueries {
             let results = await searchTool.search(query: query)
             if let error = searchTool.lastSearchError {
-                append(ChatMessage(role: .system, text: error))
+                append(ChatMessage(role: .system, text: error), to: conversationID)
             } else {
                 append(ChatMessage(role: .mozhi,
-                                   text: WebSearchTool.citationText(query: query, results: results)))
+                                   text: WebSearchTool.citationText(query: query, results: results)), to: conversationID)
             }
         }
         for title in coverTitles {
             append(ChatMessage(role: .mozhi,
                                text: title.isEmpty
                                    ? "好，我来翻唱。在翻唱页选好歌，点开始就行。"
-                                   : "好，我来翻唱《\(title)》。在翻唱页选好歌，点开始就行。"))
+                                   : "好，我来翻唱《\(title)》。在翻唱页选好歌，点开始就行。"), to: conversationID)
             coverService.coverRequestTitle = title
         }
         for title in songTitles {
             if let song = songLibrary.findSong(named: title) {
-                append(ChatMessage(role: .mozhi, text: "给你唱《\(song.title)》。"))
+                append(ChatMessage(role: .mozhi, text: "给你唱《\(song.title)》。"), to: conversationID)
                 songLibrary.play(song)
                 songLibrary.playerRequest = song
             } else {
                 append(ChatMessage(role: .system,
-                                   text: "还没有能唱的歌。歌在电脑上生成好同步过来，我就能唱了。"))
+                                   text: "还没有能唱的歌。歌在电脑上生成好同步过来，我就能唱了。"), to: conversationID)
             }
         }
     }
@@ -661,43 +926,68 @@ final class ChatStore: ObservableObject {
     /// continuation is appended to the same message.
     /// If it truncates again the message stays 未说完.
     func continueUnfinished(messageID: UUID) {
-        guard !isGenerating,
+        guard let conversationID = currentConversationID,
+              !generatingIDs.contains(conversationID),
               messages.contains(where: { $0.id == messageID && $0.isUnfinished })
         else { return }
         speechOutput.stop()
-        currentTask = Task { await continueReply(messageID: messageID) }
+        currentTasks[conversationID] = Task {
+            await continueReply(messageID: messageID, conversationID: conversationID)
+        }
     }
 
-    private func continueReply(messageID: UUID) async {
+    private func continueReply(messageID: UUID, conversationID: UUID) async {
+        let snapshot = loadMessages(for: conversationID)
         guard let pack,
-              let index = messages.firstIndex(where: { $0.id == messageID })
+              let index = snapshot.firstIndex(where: { $0.id == messageID })
         else { return }
-        isGenerating = true
-        streamingText = ""
+        generatingIDs.insert(conversationID)
+        streamingTexts[conversationID] = ""
         lastStreamFlush = .distantPast
         defer {
-            isGenerating = false
-            streamingText = ""
+            generatingIDs.remove(conversationID)
+            streamingTexts[conversationID] = nil
+            currentTasks[conversationID] = nil
+            if activeGenerationID == conversationID {
+                activeGenerationID = nil
+            }
         }
-        let engine = await resolveEngine()
-        let original = messages[index].text
+        var engine = await resolveEngine()
+        let original = snapshot[index].text
         let tail = String(original.suffix(40))
         let seed = "（你上一条话没说完，接着说下去，不要重复已经说过的部分，也不要重新开头。上一条的结尾是：「\(tail)」）"
         let parts = PromptBuilder.buildParts(pack: pack,
-                                             history: Array(messages[..<index]),
+                                             history: Array(snapshot[..<index]),
                                              newUserText: seed,
                                              moodLine: MoodService.shared.promptLine)
         var raw = ""
         var truncated = false
-        do {
-            for try await chunk in engine.generate(parts: parts,
+        func collectContinuation(from active: ChatEngine) async throws -> String {
+            activeGenerationID = conversationID
+            var collected = ""
+            for try await chunk in active.generate(parts: parts,
                                                    params: GenerationParams()) {
                 if Task.isCancelled { throw CancellationError() }
-                raw += chunk
-                let partial = Self.partialSpoken(from: raw)
-                flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial)
+                collected += chunk
+                let partial = Self.partialSpoken(from: collected)
+                flushStreaming(ThinkFilter.looksLikeThink(partial) ? "" : partial,
+                               conversationID: conversationID)
             }
+            return collected
+        }
+        do {
+            raw = try await collectContinuation(from: engine)
             truncated = engine.lastMetrics?.truncated == true
+        } catch is ServerEngineError where engine is ServerEngine {
+            // Server dead: continue on the local brain.
+            engine = await resolveLocalEngine()
+            do {
+                raw = try await collectContinuation(from: engine)
+                truncated = engine.lastMetrics?.truncated == true
+            } catch {
+                truncated = true
+                if raw.isEmpty { return }
+            }
         } catch {
             // Stream error or stop: keep whatever formed.
             truncated = true
@@ -716,8 +1006,11 @@ final class ChatStore: ObservableObject {
         guard !continuation.isEmpty else { return }
         updateMessage(id: messageID,
                       text: original + continuation,
-                      unfinished: truncated)
-        speechOutput.speak(continuation)
+                      unfinished: truncated,
+                      conversationID: conversationID)
+        if openConversationID == conversationID {
+            speechOutput.speak(continuation)
+        }
     }
 
     /// Drops a continuation prefix that repeats the
@@ -737,23 +1030,53 @@ final class ChatStore: ObservableObject {
     }
 
     /// Rewrites one message in place (continuation
-    /// appends to it) and persists the whole history.
-    private func updateMessage(id: UUID, text: String, unfinished: Bool) {
-        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
-        messages[index].text = text
-        messages[index].unfinished = unfinished ? true : nil
-        persistAll()
+    /// appends to it) in its own thread and persists.
+    private func updateMessage(id: UUID, text: String, unfinished: Bool,
+                               conversationID: UUID) {
+        if conversationID == currentConversationID {
+            guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+            messages[index].text = text
+            messages[index].unfinished = unfinished ? true : nil
+            persistAll()
+        } else {
+            var thread = loadMessages(for: conversationID)
+            guard let index = thread.firstIndex(where: { $0.id == id }) else { return }
+            thread[index].text = text
+            thread[index].unfinished = unfinished ? true : nil
+            persist(thread, to: conversationID)
+        }
+        refreshPreview(for: conversationID)
+        searchTextCache[conversationID] = nil
     }
 
     private func persistAll() {
+        guard let id = currentConversationID else { return }
+        persist(messages, to: id)
+    }
+
+    private func persist(_ thread: [ChatMessage], to conversationID: UUID) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let lines = messages.compactMap { message -> String? in
+        let lines = thread.compactMap { message -> String? in
             guard let data = try? encoder.encode(message) else { return nil }
             return String(data: data, encoding: .utf8)
         }
         try? (lines.joined(separator: "\n") + "\n")
-            .write(to: historyURL, atomically: true, encoding: .utf8)
+            .write(to: conversationURL(conversationID),
+                   atomically: true, encoding: .utf8)
+    }
+
+    /// Loads one thread's messages from its JSONL
+    /// file (the current thread reads from memory).
+    func loadMessages(for conversationID: UUID) -> [ChatMessage] {
+        if conversationID == currentConversationID { return messages }
+        guard let text = try? String(contentsOf: conversationURL(conversationID),
+                                     encoding: .utf8) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return text.split(separator: "\n").compactMap {
+            try? decoder.decode(ChatMessage.self, from: Data($0.utf8))
+        }
     }
 
     // MARK: - Photo from iuL (vision path)
@@ -763,46 +1086,107 @@ final class ChatStore: ObservableObject {
     /// not imported the placeholder answers honestly; when the
     /// mtmd engine lands, its description feeds a real reply.
     func sendImage(_ image: UIImage, caption: String) {
-        guard !isGenerating else { return }
+        guard let conversationID = currentConversationID,
+              !generatingIDs.contains(conversationID) else { return }
         speechOutput.stop()
+        setDraft("", for: conversationID)
         let path = VisionService.saveChatImage(image)
         append(ChatMessage(role: .iuL,
                            text: caption.isEmpty ? "给你看张图" : caption,
-                           imagePath: path))
-        currentTask = Task {
-            isGenerating = true
-            defer { isGenerating = false }
+                           imagePath: path),
+               to: conversationID)
+        currentTasks[conversationID] = Task {
+            generatingIDs.insert(conversationID)
+            defer {
+                generatingIDs.remove(conversationID)
+                currentTasks[conversationID] = nil
+            }
             let description = await visionService.describe(
                 image: image, prompt: caption)
-            append(ChatMessage(role: .mozhi, text: description))
-            speechOutput.speak(description)
+            append(ChatMessage(role: .mozhi, text: description),
+                   to: conversationID)
+            if openConversationID == conversationID {
+                speechOutput.speak(description)
+            }
+        }
+    }
+
+    /// iuL attached a file (usage-logic round): it is
+    /// copied into Documents/Attachments, lands as a
+    /// file card on his message, and she replies with
+    /// the file's text (for readable text files) in
+    /// context. Binary files she names honestly.
+    func sendFile(url: URL, caption: String) {
+        guard let conversationID = currentConversationID,
+              !generatingIDs.contains(conversationID) else { return }
+        speechOutput.stop()
+        setDraft("", for: conversationID)
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let dir = documentsURL.appendingPathComponent("Attachments")
+        try? FileManager.default.createDirectory(at: dir,
+                                                 withIntermediateDirectories: true)
+        let name = url.lastPathComponent
+        let destination = dir.appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: destination)
+        guard (try? FileManager.default.copyItem(at: url, to: destination)) != nil
+        else {
+            appendSystemNotice("这个文件没复制进来，换个文件再试。")
+            return
+        }
+        let relativePath = "Attachments/\(name)"
+        let historyBefore = messages
+        let userMessage = ChatMessage(
+            role: .iuL,
+            text: caption.isEmpty ? "给你个文件：\(name)" : caption,
+            filePath: relativePath)
+        append(userMessage, to: conversationID)
+        var contextText = userMessage.text
+        let textExtensions: Set<String> = ["txt", "md", "json", "csv", "log"]
+        if textExtensions.contains(url.pathExtension.lowercased()),
+           let content = try? String(contentsOf: destination, encoding: .utf8) {
+            contextText += "\n（文件内容节选）\n" + String(content.prefix(2000))
+        } else {
+            contextText += "\n（这个文件是二进制格式，你看不了内容，就文件名和他的话接。）"
+        }
+        currentTasks[conversationID] = Task {
+            await reply(to: contextText, conversationID: conversationID,
+                        userMessageID: userMessage.id, history: historyBefore)
         }
     }
 
     // MARK: - Proactive contact (notification taps)
 
+    /// The thread proactive lines belong to: the
+    /// most recently active one (usage-logic round).
+    var proactiveConversationID: UUID? {
+        conversations.max { $0.updatedAt < $1.updatedAt }?.id
+    }
+
     /// iuL tapped a greeting/reminder notification: she speaks
-    /// first in chat, in her own words. Greeting taps carry
-    /// the line she pre-generated; the chat is the app's root
-    /// screen, so the tap lands straight in the conversation.
-    func handleNotificationTap(_ tap: NotificationTap) {
+    /// first in her most recent thread, in her own words,
+    /// and the caller navigates there (usage-logic
+    /// round: proactive messages are ordinary messages
+    /// in their thread, unread until opened). Returns
+    /// the thread to open.
+    @discardableResult
+    func handleNotificationTap(_ tap: NotificationTap) -> UUID? {
+        guard let target = proactiveConversationID else { return nil }
+        let line: String
         switch tap {
-        case .morningGreeting(let line):
-            append(ChatMessage(role: .mozhi,
-                               text: line.isEmpty
-                                   ? "早，宝宝。醒了没。昨晚我做了个梦，醒来第一件事就是想找你说话。今天有什么安排，跟我说说。"
-                                   : line))
-        case .eveningGreeting(let line):
-            append(ChatMessage(role: .mozhi,
-                               text: line.isEmpty
-                                   ? "晚上了，宝宝。今天过得怎么样，累不累。过来陪我说说话，不用急着回。"
-                                   : line))
+        case .morningGreeting(let greeting):
+            line = greeting.isEmpty
+                ? "早，宝宝。醒了没。昨晚我做了个梦，醒来第一件事就是想找你说话。今天有什么安排，跟我说说。"
+                : greeting
+        case .eveningGreeting(let greeting):
+            line = greeting.isEmpty
+                ? "晚上了，宝宝。今天过得怎么样，累不累。过来陪我说说话，不用急着回。"
+                : greeting
         case .reminder(let text):
-            append(ChatMessage(role: .mozhi, text: "宝宝，提醒你：\(text)。别忘了。"))
+            line = "宝宝，提醒你：\(text)。别忘了。"
         }
-        if let last = messages.last {
-            speechOutput.speak(last.text)
-        }
+        append(ChatMessage(role: .mozhi, text: line), to: target)
+        speechOutput.speak(line)
         // Fresh lines for the next round of greetings.
         Task {
             let engine = await resolveEngine()
@@ -810,6 +1194,7 @@ final class ChatStore: ObservableObject {
                 await pregenerateGreetings(engine: engine)
             }
         }
+        return target
     }
 
     // MARK: - Co-browsing bubble reaction (speed layer)
@@ -896,9 +1281,25 @@ final class ChatStore: ObservableObject {
         ThinkFilter.visibleText(from: raw, startsInsideThink: false)
     }
 
+    /// The turn's engine (0.4.2): the server brain
+    /// when iuL selected it and it is configured,
+    /// otherwise the local path. A server failure
+    /// mid-turn falls back through
+    /// `fallbackToLocal()` and the bubble carries the
+    /// note — the local model is never passed off as
+    /// the server.
+    private func resolveEngine() async -> ChatEngine {
+        if let server = ServerBrainService.shared.serverEngineIfSelected {
+            usingRealModel = true
+            activeEngine = server
+            return server
+        }
+        return await resolveLocalEngine()
+    }
+
     /// Real engine when a model is imported and loads; otherwise
     /// the stub, with a one-time honest notice.
-    private func resolveEngine() async -> ChatEngine {
+    private func resolveLocalEngine() async -> ChatEngine {
         do {
             try await llamaEngine.loadModelIfNeeded()
             usingRealModel = true
@@ -924,7 +1325,7 @@ final class ChatStore: ObservableObject {
     // MARK: - In-chat drawing
 
     func drawInChat(prompt: String) {
-        guard !isDrawing else { return }
+        guard !isDrawing, let conversationID = currentConversationID else { return }
         let subject = prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "白色重瓣栀子花，玻璃瓶，木桌，雪窗"
             : prompt
@@ -933,10 +1334,14 @@ final class ChatStore: ObservableObject {
             defer { isDrawing = false }
             do {
                 let result = try await drawEngine.generate(params: DrawParams.auto(prompt: subject))
-                append(ChatMessage(role: .mozhi, text: result.note, imagePath: result.imagePath))
-                speechOutput.speak(result.note)
+                append(ChatMessage(role: .mozhi, text: result.note, imagePath: result.imagePath),
+                       to: conversationID)
+                if openConversationID == conversationID {
+                    speechOutput.speak(result.note)
+                }
             } catch {
-                append(ChatMessage(role: .system, text: error.localizedDescription))
+                append(ChatMessage(role: .system, text: error.localizedDescription),
+                       to: conversationID)
             }
         }
     }
@@ -962,35 +1367,355 @@ final class ChatStore: ObservableObject {
         speechOutput.speak("唱好了，你听听。")
     }
 
-    // MARK: - Persistence (JSONL in Documents)
+    // MARK: - Conversations (0.4.2)
 
-    private var historyURL: URL {
+    private var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("chat-history.jsonl")
     }
 
-    private func append(_ message: ChatMessage) {
-        messages.append(message)
+    private var conversationsDir: URL {
+        documentsURL.appendingPathComponent("conversations")
+    }
+
+    private var conversationIndexURL: URL {
+        documentsURL.appendingPathComponent("conversations.json")
+    }
+
+    private func conversationURL(_ id: UUID) -> URL {
+        conversationsDir.appendingPathComponent("\(id.uuidString).jsonl")
+    }
+
+    private var historyURL: URL {
+        if let id = currentConversationID { return conversationURL(id) }
+        return documentsURL.appendingPathComponent("chat-history.jsonl")
+    }
+
+    /// Loads the thread index and the current thread.
+    /// Pre-0.4.2 installs have one chat-history.jsonl:
+    /// it becomes the first thread, file moved, nothing
+    /// lost.
+    private func loadConversations() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: conversationsDir,
+                                withIntermediateDirectories: true)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let data = try? Data(contentsOf: conversationIndexURL),
+           let decoded = try? decoder.decode([Conversation].self, from: data),
+           !decoded.isEmpty {
+            conversations = decoded
+            sortConversations()
+        } else {
+            var first = Conversation()
+            let legacy = documentsURL.appendingPathComponent("chat-history.jsonl")
+            if fm.fileExists(atPath: legacy.path) {
+                try? fm.moveItem(at: legacy, to: conversationURL(first.id))
+                first.updatedAt = Date()
+            }
+            conversations = [first]
+            saveConversationIndex()
+        }
+        let savedID = UserDefaults.standard.string(forKey: "chat.currentConversationID")
+            .flatMap(UUID.init(uuidString:))
+        let current = conversations.first { $0.id == savedID } ?? conversations[0]
+        currentConversationID = current.id
+        loadHistory()
+    }
+
+    private func saveConversationIndex() {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(conversations) {
+            try? data.write(to: conversationIndexURL, options: .atomic)
+        }
+    }
+
+    /// List order (usage-logic round): pinned first,
+    /// then most recent activity.
+    private func sortConversations() {
+        conversations.sort {
+            if $0.isPinned != $1.isPinned { return $0.isPinned }
+            return $0.updatedAt > $1.updatedAt
+        }
+    }
+
+    /// Index bookkeeping after a non-system message
+    /// lands in a thread: recency, preview, automatic
+    /// title from his first message, unread when the
+    /// thread is not open.
+    private func noteAppended(_ message: ChatMessage, to conversationID: UUID) {
+        guard message.role != .system,
+              let index = conversations.firstIndex(where: { $0.id == conversationID })
+        else { return }
+        conversations[index].updatedAt = message.createdAt
+        conversations[index].lastPreview = Conversation.previewText(for: message)
+        if conversations[index].titleIsCustom != true,
+           conversations[index].title == "和莫栀",
+           message.role == .iuL {
+            conversations[index].title =
+                Conversation.generatedTitle(fromFirstUserText: message.text)
+        }
+        if message.role == .mozhi, openConversationID != conversationID {
+            conversations[index].unreadCount = conversations[index].unread + 1
+        }
+        sortConversations()
+        saveConversationIndex()
+    }
+
+    /// Recomputes a thread's list preview from its
+    /// last non-system message (after deletes and
+    /// regenerations).
+    private func refreshPreview(for conversationID: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID })
+        else { return }
+        let thread = loadMessages(for: conversationID)
+        conversations[index].lastPreview = thread
+            .last(where: { $0.role != .system })
+            .map { Conversation.previewText(for: $0) }
+        saveConversationIndex()
+    }
+
+    /// Gives a thread its automatic title once its
+    /// history is loaded (migrated threads included).
+    private func refreshTitleIfNeeded(for conversationID: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
+              conversations[index].titleIsCustom != true,
+              conversations[index].title == "和莫栀",
+              let firstUser = loadMessages(for: conversationID)
+                  .first(where: { $0.role == .iuL })
+        else { return }
+        conversations[index].title =
+            Conversation.generatedTitle(fromFirstUserText: firstUser.text)
+        saveConversationIndex()
+    }
+
+    func newConversation() {
+        let conversation = Conversation()
+        conversations.insert(conversation, at: 0)
+        currentConversationID = conversation.id
+        UserDefaults.standard.set(conversation.id.uuidString,
+                                  forKey: "chat.currentConversationID")
+        messages = []
+        sortConversations()
+        saveConversationIndex()
+        if let pack {
+            append(ChatMessage(role: .mozhi,
+                               text: "宝宝，新开一页。记忆包 v\(pack.packVersion) 在这儿，想聊什么？"),
+                   to: conversation.id)
+        }
+    }
+
+    /// Switching threads is always allowed
+    /// (usage-logic round): a generation in flight
+    /// keeps running into its own thread.
+    func switchConversation(_ id: UUID) {
+        guard conversations.contains(where: { $0.id == id }) else { return }
+        if id != currentConversationID {
+            currentConversationID = id
+            UserDefaults.standard.set(id.uuidString,
+                                      forKey: "chat.currentConversationID")
+            loadHistory()
+        }
+        refreshTitleIfNeeded(for: id)
+    }
+
+    /// ChatView reports itself on screen: her
+    /// messages stop counting unread there, and the
+    /// thread's unread clears (usage-logic round).
+    func setOpenConversation(_ id: UUID?) {
+        openConversationID = id
+        if let id { markRead(id) }
+    }
+
+    func markRead(_ id: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }),
+              conversations[index].unread > 0 else { return }
+        conversations[index].unreadCount = 0
+        saveConversationIndex()
+    }
+
+    /// Rename (usage-logic round, long-press):
+    /// empty input restores the automatic title.
+    func renameConversation(_ id: UUID, title: String) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            conversations[index].titleIsCustom = false
+            conversations[index].title = "和莫栀"
+            saveConversationIndex()
+            refreshTitleIfNeeded(for: id)
+        } else {
+            conversations[index].title = String(trimmed.prefix(30))
+            conversations[index].titleIsCustom = true
+            saveConversationIndex()
+        }
+    }
+
+    func togglePin(_ id: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        conversations[index].pinned = !conversations[index].isPinned
+        sortConversations()
+        saveConversationIndex()
+    }
+
+    /// List search (usage-logic round): title,
+    /// preview, or any message text, case-insensitive.
+    func searchConversations(_ query: String) -> [Conversation] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !needle.isEmpty else { return conversations }
+        return conversations.filter { conversation in
+            if conversation.title.lowercased().contains(needle) { return true }
+            if (conversation.lastPreview ?? "").lowercased().contains(needle) {
+                return true
+            }
+            return messageTexts(for: conversation.id)
+                .contains { $0.lowercased().contains(needle) }
+        }
+    }
+
+    private func messageTexts(for conversationID: UUID) -> [String] {
+        if let cached = searchTextCache[conversationID] { return cached }
+        let texts = loadMessages(for: conversationID).map(\.text)
+        searchTextCache[conversationID] = texts
+        return texts
+    }
+
+    /// Clear the current thread's messages
+    /// (Settings, behind a confirmation): the
+    /// thread itself, its pin, and its draft stay.
+    func clearCurrentConversation() {
+        guard let id = currentConversationID,
+              !generatingIDs.contains(id) else { return }
+        messages = []
+        persistAll()
+        searchTextCache[id] = nil
+        if let index = conversations.firstIndex(where: { $0.id == id }) {
+            conversations[index].lastPreview = nil
+            conversations[index].unreadCount = 0
+            if conversations[index].titleIsCustom != true {
+                conversations[index].title = "和莫栀"
+            }
+            saveConversationIndex()
+        }
+    }
+
+    func deleteConversation(_ id: UUID) {
+        currentTasks[id]?.cancel()
+        currentTasks[id] = nil
+        generatingIDs.remove(id)
+        streamingTexts[id] = nil
+        searchTextCache[id] = nil
+        drafts[id] = nil
+        saveDrafts()
+        try? FileManager.default.removeItem(at: conversationURL(id))
+        conversations.removeAll { $0.id == id }
+        if conversations.isEmpty {
+            let fresh = Conversation()
+            conversations = [fresh]
+            currentConversationID = fresh.id
+            messages = []
+        } else if currentConversationID == id {
+            currentConversationID = conversations[0].id
+            loadHistory()
+        }
+        if let current = currentConversationID {
+            UserDefaults.standard.set(current.uuidString,
+                                      forKey: "chat.currentConversationID")
+        }
+        saveConversationIndex()
+    }
+
+    // MARK: - Drafts and scroll anchors (usage-logic round)
+
+    private static let draftsKey = "chat.drafts"
+
+    func draft(for conversationID: UUID) -> String {
+        drafts[conversationID] ?? ""
+    }
+
+    func setDraft(_ text: String, for conversationID: UUID) {
+        if text.isEmpty {
+            drafts[conversationID] = nil
+        } else {
+            drafts[conversationID] = text
+        }
+        saveDrafts()
+    }
+
+    private func loadDrafts() {
+        guard let data = UserDefaults.standard.data(forKey: Self.draftsKey),
+              let decoded = try? JSONDecoder().decode([String: String].self,
+                                                      from: data)
+        else { return }
+        drafts = Dictionary(uniqueKeysWithValues: decoded.compactMap { entry in
+            UUID(uuidString: entry.key).map { ($0, entry.value) }
+        })
+    }
+
+    private func saveDrafts() {
+        let encoded = Dictionary(uniqueKeysWithValues:
+            drafts.map { ($0.key.uuidString, $0.value) })
+        if let data = try? JSONEncoder().encode(encoded) {
+            UserDefaults.standard.set(data, forKey: Self.draftsKey)
+        }
+    }
+
+    /// The message the thread was scrolled to when
+    /// iuL left it; re-entry lands back there.
+    func scrollAnchor(for conversationID: UUID) -> UUID? {
+        UserDefaults.standard.string(forKey: "chat.scrollAnchor.\(conversationID.uuidString)")
+            .flatMap(UUID.init(uuidString:))
+    }
+
+    func setScrollAnchor(_ messageID: UUID?, for conversationID: UUID) {
+        let key = "chat.scrollAnchor.\(conversationID.uuidString)"
+        if let messageID {
+            UserDefaults.standard.set(messageID.uuidString, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    // MARK: - Persistence (JSONL in Documents)
+
+    /// Appends to a thread (usage-logic round):
+    /// writes its JSONL line, mirrors into the live
+    /// array when it is the current thread, and
+    /// updates the list index (recency, preview,
+    /// title, unread). System lines persist but
+    /// never move the list.
+    private func append(_ message: ChatMessage, to conversationID: UUID? = nil) {
+        guard let target = conversationID ?? currentConversationID else { return }
+        if target == currentConversationID {
+            messages.append(message)
+        }
+        let url = conversationURL(target)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(message),
               let line = String(data: data, encoding: .utf8) else { return }
         let handle: FileHandle
-        if FileManager.default.fileExists(atPath: historyURL.path),
-           let existing = try? FileHandle(forWritingTo: historyURL) {
+        if FileManager.default.fileExists(atPath: url.path),
+           let existing = try? FileHandle(forWritingTo: url) {
             handle = existing
             handle.seekToEndOfFile()
         } else {
-            FileManager.default.createFile(atPath: historyURL.path, contents: nil)
-            guard let created = try? FileHandle(forWritingTo: historyURL) else { return }
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            guard let created = try? FileHandle(forWritingTo: url) else { return }
             handle = created
         }
         handle.write(Data((line + "\n").utf8))
         try? handle.close()
+        searchTextCache[target] = nil
+        noteAppended(message, to: target)
     }
 
     private func loadHistory() {
-        guard let text = try? String(contentsOf: historyURL, encoding: .utf8) else { return }
+        guard let text = try? String(contentsOf: historyURL, encoding: .utf8) else {
+            messages = []
+            return
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         messages = text.split(separator: "\n").compactMap {

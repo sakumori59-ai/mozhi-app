@@ -312,6 +312,44 @@ enum ThinkFilter {
             || unfoundSpeakerLines >= 2
     }
 
+    /// Fabricated-quote guard (0.4.2): when she quotes
+    /// him — "你刚才说的「一般」" — the quoted words
+    /// must exist in his recent messages. The 23:30
+    /// test quoted a "一般" he never sent. Stricter
+    /// than the transcript guard: one invented quote
+    /// of ≥4 normalized characters fails, because a
+    /// quote claims his exact words. Quotes found in
+    /// the recent-user corpus pass; her own earlier
+    /// lines do not count as his words.
+    static func fabricatedQuoteFails(spoken: String,
+                                     recentUserTexts: [String]) -> Bool {
+        // Short quotes count too when the reply
+        // attributes them to him ("你刚才说的「一般」"
+        // — the 23:30 fabrication was two characters).
+        let attributed = ["你刚才说", "你刚说", "你说"]
+            .contains(where: { spoken.contains($0) })
+        let patterns = [#"「([^」]{2,})」"#, #"“([^”]{2,})”"#, #"\"([^\"]{2,})\""#]
+        var quotes: [String] = []
+        let nsText = spoken as NSString
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for match in regex.matches(in: spoken,
+                                       range: NSRange(location: 0, length: nsText.length)) {
+                quotes.append(nsText.substring(with: match.range(at: 1)))
+            }
+        }
+        guard !quotes.isEmpty else { return false }
+        let corpus = recentUserTexts.map(normalizedForQuoteCheck)
+            .joined(separator: "\u{1}")
+        for quote in quotes {
+            let normalized = normalizedForQuoteCheck(quote)
+            guard normalized.count >= 4 || attributed else { continue }
+            guard normalized.count >= 2 else { continue }
+            if !corpus.contains(normalized) { return true }
+        }
+        return false
+    }
+
     // MARK: - Short-input guard (PC proxy v2.9 port)
 
     /// Fullwidth digits/letters folded to ASCII ("２" -> "2",

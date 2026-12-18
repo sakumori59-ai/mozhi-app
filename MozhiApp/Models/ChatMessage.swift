@@ -24,12 +24,29 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     /// kept and the row offers "接着说". Optional so
     /// history lines written before 0.4.1 still decode.
     var unfinished: Bool?
+    /// Brain provenance note (0.4.2): set when the
+    /// server brain was selected but unreachable and
+    /// this reply came from the local model instead
+    /// ("服务器没连上，这句是本地回的"). Shown as a
+    /// small caption under the bubble — the fallback
+    /// is never silent. Optional so older history
+    /// lines still decode.
+    var brainNote: String?
+    /// True on his message when her reply generation
+    /// failed outright (engine error, usage-logic
+    /// round): the row shows a retry button instead
+    /// of leaving the failure as a dead system line.
+    /// Cleared when the retry starts. Optional so
+    /// older history lines still decode.
+    var failed: Bool?
 
     var isUnfinished: Bool { unfinished == true }
+    var isFailed: Bool { failed == true }
 
     init(role: MessageRole, text: String, imagePath: String? = nil,
          filePath: String? = nil, audioPath: String? = nil,
-         unfinished: Bool? = nil) {
+         unfinished: Bool? = nil, brainNote: String? = nil,
+         failed: Bool? = nil) {
         self.id = UUID()
         self.role = role
         self.text = text
@@ -38,5 +55,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.filePath = filePath
         self.audioPath = audioPath
         self.unfinished = unfinished
+        self.brainNote = brainNote
+        self.failed = failed
     }
 }

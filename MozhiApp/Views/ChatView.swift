@@ -1,5 +1,13 @@
 import SwiftUI
 
+/// Chat page (usage-logic round, Muse-app logic):
+/// new messages auto-scroll only while iuL is at the
+/// bottom — reading history is never yanked away,
+/// a 回到底部 button appears instead. Earlier
+/// messages load in windows without a jump, the
+/// scroll position survives leaving and re-entering,
+/// same-minute timestamps merge, and day changes get
+/// a centered date divider.
 struct ChatView: View {
     @EnvironmentObject private var chatStore: ChatStore
     @EnvironmentObject private var creationTools: CreationTools
@@ -7,20 +15,51 @@ struct ChatView: View {
     @EnvironmentObject private var songLibrary: SongLibrary
     @EnvironmentObject private var coverService: CoverService
     @EnvironmentObject private var theme: DayNightTheme
+    @EnvironmentObject private var speechOutput: SpeechOutputService
     @Binding var showBrowserPage: Bool
     /// URL a tapped search/citation link asks the browser to open.
     @Binding var browserInitialURL: String?
 
-    @State private var draft = ""
     @State private var showSearch = false
+    @State private var showFiles = false
+    /// How many of the newest messages are rendered;
+    /// grows when iuL scrolls to the top.
+    @State private var visibleCount = 60
+    @State private var isAtBottom = true
+    @State private var didRestorePosition = false
+    @State private var viewportHeight: CGFloat = 800
+
+    private var conversationID: UUID? { chatStore.currentConversationID }
+
+    private var visibleMessages: [ChatMessage] {
+        Array(chatStore.messages.suffix(visibleCount))
+    }
+
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { conversationID.map { chatStore.draft(for: $0) } ?? "" },
+            set: { newValue in
+                if let conversationID {
+                    chatStore.setDraft(newValue, for: conversationID)
+                }
+            })
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottom) {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(chatStore.messages) { message in
-                            MessageRow(message: message)
+                        if chatStore.messages.count > visibleCount {
+                            loadEarlierRow(proxy: proxy)
+                        }
+                        ForEach(Array(visibleMessages.enumerated()),
+                                id: \.element.id) { index, message in
+                            if showsDateDivider(at: index) {
+                                dateDivider(for: message.createdAt)
+                            }
+                            MessageRow(message: message,
+                                       showsTime: showsTime(at: index))
                                 .id(message.id)
                         }
                         if chatStore.isGenerating {
@@ -31,29 +70,106 @@ struct ChatView: View {
                             statusRow(text: "莫栀在画……")
                                 .id("drawing")
                         }
+                        bottomSentinel
                     }
                     .padding(.vertical, 8)
+                    .scrollTargetLayout()
                 }
-                .onChange(of: chatStore.messages.count) { _, _ in scrollToBottom(proxy) }
-                .onChange(of: chatStore.streamingText) { _, _ in scrollToBottom(proxy) }
-                .onChange(of: chatStore.isGenerating) { _, _ in scrollToBottom(proxy) }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { viewportHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { _, height in
+                                viewportHeight = height
+                            }
+                    }
+                )
+                .coordinateSpace(name: "chatScroll")
+                .onScrollTargetVisibilityChange(idType: UUID.self,
+                                                threshold: 0.1) { visible in
+                    // Remember where he left off, so
+                    // re-entry lands back here.
+                    if let conversationID, let first = visible.first {
+                        chatStore.setScrollAnchor(first, for: conversationID)
+                    }
+                }
+                .onChange(of: chatStore.messages.count) { _, _ in
+                    if isAtBottom { scrollToBottom(proxy) }
+                }
+                .onChange(of: chatStore.streamingText) { _, _ in
+                    if isAtBottom { scrollToBottom(proxy) }
+                }
+                .onChange(of: chatStore.isGenerating) { _, generating in
+                    if generating || isAtBottom { scrollToBottom(proxy) }
+                }
+                .onAppear {
+                    if let conversationID {
+                        chatStore.setOpenConversation(conversationID)
+                    }
+                    restorePosition(proxy)
+                }
+                .onDisappear {
+                    chatStore.setOpenConversation(nil)
+                }
+
+                if !isAtBottom {
+                    Button {
+                        scrollToBottom(proxy)
+                    } label: {
+                        Label("回到底部", systemImage: "arrow.down.circle.fill")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(theme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                    }
+                    .foregroundStyle(theme.accent)
+                    .padding(.bottom, 10)
+                    .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                }
             }
-
-            Divider().overlay(theme.border)
-
-            ComposerView(draft: $draft,
-                         isGenerating: chatStore.isGenerating,
-                         onSend: send,
-                         onStop: { chatStore.stopGenerating() },
-                         onQuickDraw: { chatStore.drawInChat(prompt: draft) },
-                         onBrowserTap: { showBrowserPage = true },
-                         onSearchTap: { showSearch = true },
-                         onPhotoPicked: { image in
-                             chatStore.sendImage(image, caption: draft)
-                             draft = ""
-                         })
+        }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 0) {
+                Divider().overlay(theme.border)
+                ComposerView(draft: draftBinding,
+                             isGenerating: chatStore.isGenerating,
+                             onSend: send,
+                             onStop: { chatStore.stopGenerating() },
+                             onQuickDraw: {
+                                 chatStore.drawInChat(prompt: draftBinding.wrappedValue)
+                             },
+                             onBrowserTap: { showBrowserPage = true },
+                             onSearchTap: { showSearch = true },
+                             onPhotoSend: { image, caption in
+                                 isAtBottom = true
+                                 chatStore.sendImage(image, caption: caption)
+                             },
+                             onFileSend: { url, caption in
+                                 isAtBottom = true
+                                 chatStore.sendFile(url: url, caption: caption)
+                             })
+            }
         }
         .background(theme.background)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showFiles = true
+                } label: {
+                    Image(systemName: "folder")
+                }
+                .accessibilityLabel("我的文件")
+                Button {
+                    speechOutput.isEnabled.toggle()
+                } label: {
+                    Image(systemName: speechOutput.isEnabled
+                          ? "speaker.wave.2.fill" : "speaker.slash")
+                }
+                .accessibilityLabel(speechOutput.isEnabled ? "关掉朗读" : "打开朗读")
+            }
+        }
+        .sheet(isPresented: $showFiles) { FilesView() }
         // Citation links open in her browser, not Safari.
         .environment(\.openURL, OpenURLAction { url in
             browserInitialURL = url.absoluteString
@@ -94,27 +210,156 @@ struct ChatView: View {
             set: { if !$0 { coverService.coverRequestTitle = nil } })) {
             CoverView()
         }
-        .onChange(of: reminderService.pendingTap) { _, tap in
-            guard let tap else { return }
-            reminderService.pendingTap = nil
-            chatStore.handleNotificationTap(tap)
+    }
+
+    // MARK: - Scroll behaviour
+
+    /// Invisible marker at the very bottom; its
+    /// position in the scroll coordinate space tells
+    /// us whether iuL is at the bottom.
+    private var bottomSentinel: some View {
+        GeometryReader { geo in
+            Color.clear
+                .onChange(of: geo.frame(in: .named("chatScroll")).minY) { _, minY in
+                    // The sentinel sits at the content
+                    // end; its top inside the visible
+                    // band (plus a small slack) means
+                    // iuL is at the bottom.
+                    isAtBottom = minY < viewportHeight + 60
+                }
+                .onAppear {
+                    isAtBottom = geo.frame(in: .named("chatScroll")).minY
+                        < viewportHeight + 60
+                }
+        }
+        .frame(height: 1)
+        .id("bottom")
+    }
+
+    private func restorePosition(_ proxy: ScrollViewProxy) {
+        guard !didRestorePosition else { return }
+        didRestorePosition = true
+        if let conversationID,
+           let anchor = chatStore.scrollAnchor(for: conversationID),
+           chatStore.messages.contains(where: { $0.id == anchor }) {
+            // Make sure the anchor is inside the
+            // rendered window before scrolling to it.
+            if let index = chatStore.messages.firstIndex(where: { $0.id == anchor }) {
+                visibleCount = max(visibleCount, chatStore.messages.count - index)
+            }
+            proxy.scrollTo(anchor, anchor: .top)
+        } else {
+            scrollToBottom(proxy, animated: false)
         }
     }
 
-    /// Streaming display: while she thinks, the placeholder; once
-    /// spoken text starts forming, her partial words stream in.
-    /// Think content is never shown.
+    private func loadEarlierRow(proxy: ScrollViewProxy) -> some View {
+        Button {
+            let anchorID = visibleMessages.first?.id
+            visibleCount += 60
+            // Re-anchor on the previously first
+            // visible message so the view does not
+            // jump when earlier rows are prepended.
+            DispatchQueue.main.async {
+                if let anchorID {
+                    proxy.scrollTo(anchorID, anchor: .top)
+                }
+            }
+        } label: {
+            Text("加载更早的消息")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(theme.accent)
+                .padding(.vertical, 8)
+        }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        let action = {
+            if chatStore.isGenerating {
+                proxy.scrollTo("generating", anchor: .bottom)
+            } else if let last = chatStore.messages.last {
+                proxy.scrollTo(last.id, anchor: .bottom)
+            }
+        }
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) { action() }
+        } else {
+            action()
+        }
+        isAtBottom = true
+    }
+
+    // MARK: - Time grouping
+
+    private func showsDateDivider(at index: Int) -> Bool {
+        let messages = visibleMessages
+        guard index < messages.count else { return false }
+        if index == 0 { return true }
+        return !Calendar.current.isDate(messages[index].createdAt,
+                                        inSameDayAs: messages[index - 1].createdAt)
+    }
+
+    private func showsTime(at index: Int) -> Bool {
+        let messages = visibleMessages
+        guard index < messages.count else { return true }
+        if index == 0 { return true }
+        let minute: (Date) -> Int = {
+            Int($0.timeIntervalSince1970 / 60)
+        }
+        return minute(messages[index].createdAt)
+            != minute(messages[index - 1].createdAt)
+    }
+
+    private func dateDivider(for date: Date) -> some View {
+        let calendar = Calendar.current
+        let label: String
+        if calendar.isDateInToday(date) {
+            label = "今天"
+        } else if calendar.isDateInYesterday(date) {
+            label = "昨天"
+        } else {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "zh_CN")
+            formatter.dateFormat = "M月d日 EEEE"
+            label = formatter.string(from: date)
+        }
+        return Text(label)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(theme.secondaryText)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .background(theme.surface, in: Capsule())
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+    }
+
+    // MARK: - Generating indicator
+
+    /// Streaming display: before the first visible
+    /// token, the 正在输入 indicator; once spoken
+    /// text starts forming, her partial words stream
+    /// in. Think content is never shown.
     @ViewBuilder
     private var generatingRow: some View {
         if chatStore.streamingText.isEmpty {
-            statusRow(text: "莫栀在想……")
+            HStack(alignment: .top, spacing: 8) {
+                MozhiAvatar(size: 28)
+                TypingDots()
+                    .padding(.top, 8)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         } else {
-            Text(chatStore.streamingText)
-                .font(.body)
-                .foregroundStyle(theme.primaryText)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
+            HStack(alignment: .top, spacing: 8) {
+                MozhiAvatar(size: 28)
+                Text(chatStore.streamingText)
+                    .font(.body)
+                    .foregroundStyle(theme.primaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         }
     }
 
@@ -130,19 +375,38 @@ struct ChatView: View {
         .padding(.vertical, 6)
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.2)) {
-            if chatStore.isGenerating {
-                proxy.scrollTo("generating", anchor: .bottom)
-            } else if let last = chatStore.messages.last {
-                proxy.scrollTo(last.id, anchor: .bottom)
+    private func send() {
+        let text = draftBinding.wrappedValue
+        draftBinding.wrappedValue = ""
+        // Sending always lands at the bottom.
+        isAtBottom = true
+        chatStore.send(text)
+    }
+}
+
+/// Three pulsing dots — the 正在输入 indicator.
+private struct TypingDots: View {
+    @EnvironmentObject private var theme: DayNightTheme
+    @State private var phase = 0
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(0..<3, id: \.self) { index in
+                Circle()
+                    .fill(theme.secondaryText)
+                    .frame(width: 7, height: 7)
+                    .opacity(phase == index ? 1 : 0.3)
+                    .scaleEffect(phase == index ? 1.15 : 0.85)
             }
         }
-    }
-
-    private func send() {
-        let text = draft
-        draft = ""
-        chatStore.send(text)
+        .accessibilityLabel("莫栀正在输入")
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    phase = (phase + 1) % 3
+                }
+            }
+        }
     }
 }

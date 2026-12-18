@@ -99,6 +99,7 @@ final class LearnService: ObservableObject {
         case .reconcile: return "reconcile"
         case .capability: return "capability"
         case .explain: return "explain"
+        case .comprehension: return "comprehension"
         case .other: return "other"
         }
     }

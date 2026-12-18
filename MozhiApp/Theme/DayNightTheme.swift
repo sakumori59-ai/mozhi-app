@@ -1,19 +1,42 @@
+import UIKit
 import SwiftUI
 
-/// Day/night by local time, same convention as the PC app:
-/// light 06:30–18:30, dark otherwise. Re-evaluated every minute.
+/// Appearance (0.4.2): follows the system light/dark
+/// setting by default, Muse-app style; the old
+/// time-of-day mode (light 06:30–18:30, PC convention)
+/// stays as an option in Settings. Re-evaluated on a
+/// short timer so a system flip lands within seconds.
 final class DayNightTheme: ObservableObject {
     @Published private(set) var isDay: Bool
+    @Published var followSystem: Bool {
+        didSet {
+            UserDefaults.standard.set(followSystem,
+                                      forKey: "theme.followSystem")
+            refresh()
+        }
+    }
 
     private var timer: Timer?
 
     init(now: Date = Date()) {
-        self.isDay = DayNightTheme.isDaytime(now)
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let day = DayNightTheme.isDaytime(Date())
-            if day != self.isDay { self.isDay = day }
+        let follow = UserDefaults.standard
+            .object(forKey: "theme.followSystem") as? Bool ?? true
+        self.followSystem = follow
+        self.isDay = follow ? !DayNightTheme.systemIsDark
+                            : DayNightTheme.isDaytime(now)
+        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.refresh()
         }
+    }
+
+    static var systemIsDark: Bool {
+        UITraitCollection.current.userInterfaceStyle == .dark
+    }
+
+    func refresh() {
+        let day = followSystem ? !Self.systemIsDark
+                               : Self.isDaytime(Date())
+        if day != isDay { isDay = day }
     }
 
     deinit { timer?.invalidate() }
@@ -24,7 +47,12 @@ final class DayNightTheme: ObservableObject {
         return minutes >= 6 * 60 + 30 && minutes < 18 * 60 + 30
     }
 
-    var colorScheme: ColorScheme { isDay ? .light : .dark }
+    /// nil in follow-system mode: SwiftUI then uses
+    /// the system scheme, and `isDay` tracks it for
+    /// the custom palette.
+    var colorScheme: ColorScheme? {
+        followSystem ? nil : (isDay ? .light : .dark)
+    }
 
     var background: Color {
         isDay ? Color(red: 0.98, green: 0.97, blue: 0.95)

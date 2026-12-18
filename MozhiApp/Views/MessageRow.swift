@@ -11,19 +11,33 @@ struct MessageRow: View {
     @EnvironmentObject private var songLibrary: SongLibrary
     @EnvironmentObject private var chatStore: ChatStore
     let message: ChatMessage
+    /// Time labels merge within the same minute
+    /// (usage-logic round): ChatView passes false
+    /// when the previous message shares the minute.
+    var showsTime: Bool = true
 
     @State private var showFile = false
     @State private var showGif = false
+    @State private var showImageViewer = false
 
     var body: some View {
         switch message.role {
         case .mozhi:
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(spacing: 2) {
+            HStack(alignment: .top, spacing: 8) {
+                MozhiAvatar(size: 28)
+                VStack(alignment: .leading, spacing: 8) {
                 messageText(message.text)
                     .font(.body)
                     .foregroundStyle(theme.primaryText)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if showsTime {
+                    Text(message.createdAt.formatted(
+                        date: .omitted, time: .shortened))
+                        .font(.caption2)
+                        .foregroundStyle(theme.secondaryText)
+                }
                 if message.isUnfinished {
                     // Generation stopped mid-reply (0.4.1):
                     // the partial text stays, and 接着说
@@ -49,9 +63,40 @@ struct MessageRow: View {
                 if let audioPath = message.audioPath {
                     audioCard(path: audioPath)
                 }
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
+            .contextMenu {
+                Button {
+                    UIPasteboard.general.string = message.text
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                }
+                Button {
+                    chatStore.regenerate(messageID: message.id)
+                } label: {
+                    Label("重新生成", systemImage: "arrow.clockwise")
+                }
+                .disabled(chatStore.isGenerating)
+                Button(role: .destructive) {
+                    chatStore.deleteMessage(message.id)
+                } label: {
+                    Label("删除这条", systemImage: "trash")
+                }
+                .disabled(chatStore.isGenerating)
+            }
+            if let brainNote = message.brainNote {
+                // System-class notice (usage-logic
+                // round): centered small text, never
+                // inside her bubble column.
+                Text(brainNote)
+                    .font(.caption2)
+                    .foregroundStyle(theme.secondaryText)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
+            }
+            }
 
         case .iuL:
             HStack {
@@ -67,10 +112,53 @@ struct MessageRow: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(theme.bubble, in: RoundedRectangle(cornerRadius: 16))
+                    if let filePath = message.filePath {
+                        fileCard(path: filePath)
+                    }
+                    if showsTime {
+                        Text(message.createdAt.formatted(
+                            date: .omitted, time: .shortened))
+                            .font(.caption2)
+                            .foregroundStyle(theme.secondaryText)
+                    }
+                    if message.isFailed {
+                        // Her reply never landed
+                        // (usage-logic round): the
+                        // failure sits on his bubble
+                        // with a retry, Claude-style.
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .foregroundStyle(.red)
+                            Text(chatStore.failedReasons[message.id]
+                                 ?? "这句没回上")
+                                .font(.caption)
+                                .foregroundStyle(theme.secondaryText)
+                                .lineLimit(2)
+                            Button("重试") {
+                                chatStore.retryFailed(messageID: message.id)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.accent)
+                            .disabled(chatStore.isGenerating)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 3)
+            .contextMenu {
+                Button {
+                    UIPasteboard.general.string = message.text
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                }
+                Button(role: .destructive) {
+                    chatStore.deleteMessage(message.id)
+                } label: {
+                    Label("删除这条", systemImage: "trash")
+                }
+                .disabled(chatStore.isGenerating)
+            }
 
         case .system:
             Text(message.text)
@@ -124,6 +212,7 @@ struct MessageRow: View {
                 .scaledToFit()
                 .frame(maxWidth: 280)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                .onTapGesture { showImageViewer = true }
                 .contextMenu {
                     Button {
                         showGif = true
@@ -133,6 +222,9 @@ struct MessageRow: View {
                 }
                 .sheet(isPresented: $showGif) {
                     GifView(initialImages: [uiImage])
+                }
+                .fullScreenCover(isPresented: $showImageViewer) {
+                    ImageViewerView(image: uiImage)
                 }
         }
     }

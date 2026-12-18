@@ -141,6 +141,12 @@ enum PromptBuilder {
         /// Asking for an explanation: "改了啥",
         /// "为什么". Plain words, conclusion first (0.3.6).
         case explain
+        /// Asking whether she understood: "你懂我
+        /// 意思？", "懂的什么". She must restate his
+        /// point in her own words — a bare "懂了" or a
+        /// topic jump is the 23:30 failure this class
+        /// exists to prevent (0.4.2).
+        case comprehension
         /// Anything else short: "无聊", "困了".
         case other
     }
@@ -199,11 +205,26 @@ enum PromptBuilder {
     /// and "你是不是烦我了" are short turns in every
     /// way that matters — while the plain short kinds
     /// keep the 4-character gate.
+    /// True when he is checking whether she understood
+    /// (0.4.2): "你懂我意思？", "你刚才说懂了，懂的
+    /// 什么". The reply owes him a restatement of his
+    /// point, not a bare "懂了".
+    static func isComprehensionAsk(_ text: String) -> Bool {
+        ["懂我意思", "懂我吗", "你懂吗", "懂的什么", "懂什么",
+         "明白我意思", "听懂没", "听懂了吗", "我说什么",
+         "我说的什么", "懂了吗", "懂没懂"]
+            .contains(where: { text.contains($0) })
+    }
+
     static func shortKind(for userText: String) -> ShortKind? {
         let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, ThinkFilter.anchorToken(trimmed) == nil else { return nil }
         let isPlainShort = ThinkFilter.isShortReplyInput(trimmed)
-        guard isPlainShort || trimmed.count <= 9 else { return nil }
+        // Comprehension checks may run a little longer
+        // ("你刚才说懂了，懂的什么" is 11 characters).
+        guard isPlainShort || trimmed.count <= 9
+            || (trimmed.count <= 16 && isComprehensionAsk(trimmed)) else { return nil }
+        if isComprehensionAsk(trimmed) { return .comprehension }
         // Emoji-only first (0.3.5): a bare face carries no
         // words to echo, and the generic "other" path let
         // the model fill the silence with invented events.
@@ -612,7 +633,25 @@ enum PromptBuilder {
             leads = ["我大白话跟你说。", "改的是这几处，我一条条说。",
                      "为什么啊，我说清。", "不绕弯子，直接说。",
                      "你问得对，我解释一下。"]
+        case .comprehension:
+            // The lead opens the restatement itself; the
+            // generation continues it with his point in
+            // her words. A bare "懂了" lead would repeat
+            // the 23:30 failure (0.4.2).
+            leads = ["你刚才说的是，", "你说的意思是，",
+                     "你刚才那句是说，", "我听懂的是，",
+                     "你说的是，"]
         case .other:
+            // Literal short answers (0.4.2): "没有" /
+            // "对" answer her question word for word —
+            // the 23:30 chain answered "没有" with
+            // "你这是连着试我啊", a probe theme where a
+            // plain acknowledgement belonged.
+            if ["没有", "没", "对", "是的", "是"].contains(core) {
+                leads = ["哦，\(core)啊。", "\(core)啊，我知道了。",
+                         "嗯，\(core)。"]
+                break
+            }
             var set = ["嗯，我懂你的意思。", "跟我说说，我听着呢。",
                        "听见啦，你接着说，我陪着你。"]
             if !core.isEmpty {
@@ -676,26 +715,17 @@ enum PromptBuilder {
     static func testingLeads(kind: ShortKind,
                              defaultLeads: [String],
                              userText: String) -> [String] {
-        switch kind {
-        case .emoji:
+        // Probe theme is emoji-only since 0.4.2: in a
+        // text chain the "试我" lead read as her
+        // deflecting a plain answer ("没有" ->
+        // "你这是连着试我啊", 23:30 test). Text kinds
+        // keep their own leads untouched; the emoji
+        // pool keeps at most one probe-flavored lead,
+        // anchored in the face's meaning.
+        if kind == .emoji {
             return emojiTestingLeads(for: userText)
-        case .ack:
-            return defaultLeads + ["就一个嗯，又试我呢？"]
-        case .call:
-            return defaultLeads + ["又喊我，试我呢？"]
-        case .selfRef:
-            return defaultLeads + ["你这是试我呢，我接住了。"]
-        case .question:
-            return defaultLeads + ["又考我呢？行，我认真答。"]
-        case .affection:
-            return defaultLeads + ["想我了啊，又试我呢？"]
-        case .memoryAsk:
-            return defaultLeads + ["记得的，你考我呢？"]
-        case .other:
-            return defaultLeads + ["嗯？你这是连着试我啊。"]
-        default:
-            return defaultLeads
         }
+        return defaultLeads
     }
 
     /// What an emoji-only input means, routed by the
@@ -1051,6 +1081,17 @@ enum PromptBuilder {
         guard let kind = shortKind(for: userText, history: history) else {
             return ThinkFilter.fallback
         }
+        // Comprehension fallback (0.4.2): restate his
+        // last claim back verbatim — even the fallback
+        // must say what she understood, never a bare
+        // "懂了".
+        if kind == .comprehension {
+            if let claim = history.last(where: { $0.role == .iuL })?.text,
+               !claim.isEmpty {
+                return "你刚才说的是「\(String(claim.prefix(40)))」，我懂的是这个意思。"
+            }
+            return "你刚才那句我没接准，你再说一遍，我这次听清。"
+        }
         let lead = shortReplyLead(userText: userText,
                                   previousSpoken: previousSpoken,
                                   offset: offset,
@@ -1105,6 +1146,8 @@ enum PromptBuilder {
             tail = "你想让我现在就试给你看吗？"
         case .explain:
             tail = "没说清你再问我，我换个说法。"
+        case .comprehension:
+            tail = "就是这个意思，我没接错吧？"
         case .other:
             tail = "我陪你聊聊，你先说。"
         }
@@ -1448,6 +1491,8 @@ enum PromptBuilder {
             return "他问你能不能做。照实说能、不能、能做到哪一步，有条件就说清条件；不夸大，不假装会。"
         case .explain:
             return "他要解释。用大白话先说结论，再说改了什么、为什么、代价是什么；不绕弯子，不只给标题式说法。"
+        case .comprehension:
+            return "他问你懂没懂。用自己的话把他刚才说的意思复述出来（说出他话里的具体东西），不许只回「懂了」，不许跳去别的话题；复述完可以问一句对不对。复述只许用他真说过的内容，不许编他没说过的词。"
         default:
             return nil
         }
@@ -1460,6 +1505,9 @@ enum PromptBuilder {
     /// chat keeps the plain prompt.
     static func turnHint(for userText: String) -> String? {
         let t = userText
+        if isComprehensionAsk(t) {
+            return "他问你懂没懂。用自己的话把他刚才说的意思复述出来，不许只回「懂了」，不许跳话题；复述只用他真说过的内容。"
+        }
         if ["不气了", "别气了", "不生气了", "不吵了", "和好"]
             .contains(where: { t.contains($0) }) {
             return "他递台阶和好了。接住台阶、认刚才那点没接好，语气软下来；不翻旧账、不辩解，不编造刚才吵的具体细节。"
@@ -1552,6 +1600,7 @@ enum PromptBuilder {
             case .reconcile: return "吵后和好"
             case .capability: return "问能力"
             case .explain: return "要解释"
+            case .comprehension: return "问懂没懂"
             case .other: return "短句闲聊"
             }
         }
@@ -1636,6 +1685,8 @@ enum PromptBuilder {
             return claim == "无" ? "她上一句说的话" : "她上一句说的「\(claim)」"
         case "问记忆":
             return "他刚说的话"
+        case "问懂没懂":
+            return "他上一句说的话"
         case "催进度":
             return "正在做的事"
         case "吵后和好":
@@ -1709,6 +1760,18 @@ enum PromptBuilder {
             return "他说没事背后的事"
         case "问记忆":
             return "他刚说的话"
+        case "问懂没懂":
+            // The point is his claim itself, so the
+            // point check (forced for this class in
+            // ChatStore) verifies the restatement
+            // actually carries his words' core.
+            if let claim = history.last(where: { $0.role == .iuL })?.text {
+                let core = String(claim.filter {
+                    !"，。！？!?…、；：·~ \t\n\r".contains($0)
+                }.prefix(12))
+                if core.count >= 2 { return core }
+            }
+            return "他刚才那句话的意思"
         case "问能力":
             return "能不能做、做到哪一步"
         case "要解释":
