@@ -689,3 +689,15 @@ Codemagic Archive 校验失败：`WhisperBridge.framework did not contain an Inf
 - **失败一**：`ChatView.swift:88` 用了 iOS 18 的 `onScrollTargetVisibilityChange`，工程目标 iOS 17。修：改用 GeometryReader + PreferenceKey（`MessageTopKey`）追踪——每条已渲染消息上报其顶部在 `chatScroll` 坐标系的 minY，`onPreferenceChange` 取视口内最靠上的行记为滚动锚点（`lastReportedAnchor` 去重）。贴底判定本就走底部哨兵 GeometryReader，不受影响；行为保持：上翻看历史不强拉、浮「回到底部」、自己发送落底、重进恢复锚点。`.scrollTargetLayout()` 为 iOS 17 API，保留。
 - **失败二**：`ServerStore.swift:50` `ServerProfile: Codable` 合成失败——成员 `apiKind: ServerAPIKind` 的枚举未声明 Codable。修：`ServerAPIKind` 加 Codable（String 原始值自动合成）；`BrainSource` 一并加 Codable 防御。逐项复查本版全部 Codable 声明：`ServerPlatform`（String+Codable ✓）、`BillingSession`（Date 走 iso8601 策略 ✓）、`Conversation`/`ChatMessage`（成员全为基础类型/可选，旧数据可解 ✓）；计算属性不参与合成。iOS 18 API 全仓复查：`onScrollGeometryChange`/`defaultScrollAnchor`/`scrollPosition(`/`scrollTargetVisibility` 均无残留。
 - 镜像：原 31 项 + 逻辑镜像重跑全过（逻辑镜像的接线断言由旧 API 名更新为 `MessageTopKey`/`onPreferenceChange`）；双树同步、括号平衡 0。修复包 `hidden_files/push-0.4.2-fix/`（提交信息 `0.4.2 fix: iOS17 scroll tracking + ServerStore Codable`）。
+
+### §36 0.4.3 (25) 聊天界面照 Muse 收干净（iuL 2026-12-18 21:40 截图指令）
+
+- **聊天页极简**：顶栏只剩系统返回键 + 小头像 + 对话标题（`ChatView` principal 项）；原顶栏文件夹/喇叭按钮移除。消息区不变（气泡/时间/长按菜单/文件卡/大图/回到底部/加载更早）。
+- **输入区极简**：常驻只剩「+」附件键 + 多行输入框 + 语音键（按住说话逻辑原样）+ 发送键（有内容才亮、生成中变停止键）。原一排图标（画笔/图片/附件/浏览器/搜索）全部收进「+」面板或标签页。
+- **「+」附件面板**（Muse 式，sheet .medium）：拍照（新增 `CameraPicker`，走同一预览待发路径；`project.yml` 补 `NSCameraUsageDescription`）、相册图片（`photosPicker(isPresented:)`）、文件、语音输入（点按听写填框不自动发）、联网搜索（原 `SearchView` 入口改面板项，查证与引用开浏览器逻辑不变）。附件先预览可取消再发（0.4.2 逻辑原样）。
+- **挪走入口去向（功能不删）**：画图→创作标签一级「画图」（`DrawView`，本就存在；聊天内文字画图意图仍走 ChatStore 原路径）；浏览器→陪刷标签（`BrowserView`，引用链接开浏览器不变）；文件→创作页「我的文件」+ 设置页文件入口（原有）；朗读开关→设置「她的回复自动念出来」Toggle（原有）+ 她消息长按新增「朗读这条」（`SpeechOutputService.speak(force:)`，自动朗读关时点按也读）；麦克风→输入区语音键（原有）。
+- **对话列表页**：顶栏只剩头像+「莫栀」标题与新建对话键；原脑子来源小字移除（设置/服务器页可见）；搜索框、置顶/重命名/删除/未读逻辑不变。
+- **视觉**：SF Symbols 图标、用户气泡右对齐圆角、她的消息左对齐带头像、输入框圆角描边，向 Muse app 靠拢，不抄素材。
+- **不动**：分类/守卫/结构化想/服务器脑子/同步/自学全部未动；`ChatStore.drawInChat` 保留（无常驻入口调用，文字意图路径不受影响）。
+- **镜像**：`hidden_files/push-0.4.3/mirror_tests_043.py`——入口可达清单逐项断言（每个被挪功能有新入口且调用同一服务）、输入区三态（空发送禁用/有内容亮/生成中停止键）、附件面板五项齐全、旧常驻图标无残留；原 31 项 + 逻辑镜像重跑全过；双树同步、括号平衡 0、公开树占位包 packVersion 0。
+- **验收（装机后）**：①聊天页顶栏只有返回+头像标题；②输入区只有 +/输入框/语音/发送；③「+」面板五项齐全，拍照/相册/文件都先预览可取消；④创作页画图、陪刷页浏览器、创作页文件、设置朗读开关、长按她消息「朗读这条」逐项可达；⑤生成中发送键变停止键，停下保留部分；⑥对话列表顶栏干净、搜索可用。
