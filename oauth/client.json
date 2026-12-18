@@ -1,0 +1,1 @@
+{"client_id":"https://raw.githubusercontent.com/sakumori59-ai/mozhi-app/main/oauth/client.json","client_name":"Mozhi (Muse)","redirect_uris":["https://agent.meta.ai/api/hatch/oauth/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}
