@@ -6,14 +6,13 @@ import SwiftUI
 /// a relative time, and an unread badge. Tap opens,
 /// leading swipe pins, trailing swipe deletes
 /// (confirmed), long-press renames / pins / deletes.
-/// Search matches titles and message text. The
-/// header carries her avatar and the current brain
-/// (本地/服务器） so iuL always knows who is answering.
+/// Search matches titles and message text. Top bar
+/// is title + new-conversation only (0.4.3); brain
+/// source lives in 设置/服务器.
 struct ConversationListView: View {
     @EnvironmentObject private var chatStore: ChatStore
     @EnvironmentObject private var theme: DayNightTheme
     @EnvironmentObject private var reminderService: ReminderService
-    @StateObject private var brain = ServerBrainService.shared
     @Binding var showBrowserPage: Bool
     @Binding var browserInitialURL: String?
     @State private var path: [UUID] = []
@@ -82,15 +81,11 @@ struct ConversationListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
+                    // 0.4.3: title only up top, Muse-style;
+                    // brain source lives in 设置/服务器.
                     HStack(spacing: 8) {
                         MozhiAvatar(size: 30)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("莫栀").font(.headline)
-                            Text(brain.source == .server
-                                 ? "服务器脑子" : "本地脑子")
-                                .font(.caption2)
-                                .foregroundStyle(theme.secondaryText)
-                        }
+                        Text("莫栀").font(.headline)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

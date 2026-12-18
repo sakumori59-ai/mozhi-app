@@ -11,8 +11,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.4.2"
-    CURRENT_PROJECT_VERSION: "24"
+    MARKETING_VERSION: "0.4.3"
+    CURRENT_PROJECT_VERSION: "25"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
@@ -120,6 +120,7 @@ targets:
         # Voice input (SFSpeechRecognizer + AVAudioEngine) and
         # read-aloud (AVSpeechSynthesizer) are wired; both
         # permission strings are required.
+        NSCameraUsageDescription: 莫栀看你拍的照片时需要用相机。
         NSMicrophoneUsageDescription: 莫栀听你说话时需要用麦克风转文字。
         NSSpeechRecognitionUsageDescription: 莫栀把你的话转成文字时需要语音识别。
         # GIF page saves finished GIFs into the system photo library.

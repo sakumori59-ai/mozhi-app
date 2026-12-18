@@ -58,8 +58,11 @@ final class SpeechOutputService: ObservableObject {
         synthesizer.delegate = delegateBox
     }
 
-    func speak(_ text: String) {
-        guard isEnabled else { return }
+    /// Reads text aloud. Auto-read passes through
+    /// isEnabled; an explicit 朗读这条 tap passes
+    /// force so it speaks even with auto-read off.
+    func speak(_ text: String, force: Bool = false) {
+        guard isEnabled || force else { return }
         let cleaned = Self.cleanForSpeech(text)
         guard !cleaned.isEmpty else { return }
         stop()
