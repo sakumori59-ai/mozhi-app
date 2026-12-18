@@ -10,7 +10,7 @@ import Foundation
 /// guard behave identically on both brains. When the
 /// server is unreachable the turn falls back to the
 /// local model and the bubble says so — never silently.
-enum BrainSource: String, CaseIterable {
+enum BrainSource: String, CaseIterable, Codable {
     case local
     case server
 
@@ -29,7 +29,7 @@ enum BrainSource: String, CaseIterable {
     }
 }
 
-enum ServerAPIKind: String, CaseIterable {
+enum ServerAPIKind: String, CaseIterable, Codable {
     case ollama
     case openAI
 

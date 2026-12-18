@@ -28,6 +28,9 @@ struct ChatView: View {
     @State private var isAtBottom = true
     @State private var didRestorePosition = false
     @State private var viewportHeight: CGFloat = 800
+    /// Last scroll anchor written to the store, so
+    /// preference churn does not rewrite it.
+    @State private var lastReportedAnchor: UUID?
 
     private var conversationID: UUID? { chatStore.currentConversationID }
 
@@ -61,6 +64,13 @@ struct ChatView: View {
                             MessageRow(message: message,
                                        showsTime: showsTime(at: index))
                                 .id(message.id)
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear.preference(
+                                            key: MessageTopKey.self,
+                                            value: [message.id:
+                                                geo.frame(in: .named("chatScroll")).minY])
+                                    })
                         }
                         if chatStore.isGenerating {
                             generatingRow
@@ -85,12 +95,24 @@ struct ChatView: View {
                     }
                 )
                 .coordinateSpace(name: "chatScroll")
-                .onScrollTargetVisibilityChange(idType: UUID.self,
-                                                threshold: 0.1) { visible in
-                    // Remember where he left off, so
-                    // re-entry lands back here.
-                    if let conversationID, let first = visible.first {
-                        chatStore.setScrollAnchor(first, for: conversationID)
+                // iOS 17 scroll-anchor tracking (the
+                // iOS 18 visibility API is unavailable):
+                // each rendered row reports its top in
+                // the scroll coordinate space; the
+                // topmost row inside the viewport is
+                // remembered, so re-entry lands back
+                // where he left off.
+                .onPreferenceChange(MessageTopKey.self) { tops in
+                    guard let conversationID else { return }
+                    let inView = tops.filter {
+                        $0.value >= -40 && $0.value < viewportHeight
+                    }
+                    let anchor = inView.min(by: { $0.value < $1.value })?.key
+                        ?? tops.filter { $0.value < viewportHeight }
+                            .max(by: { $0.value < $1.value })?.key
+                    if let anchor, anchor != lastReportedAnchor {
+                        lastReportedAnchor = anchor
+                        chatStore.setScrollAnchor(anchor, for: conversationID)
                     }
                 }
                 .onChange(of: chatStore.messages.count) { _, _ in
@@ -381,6 +403,18 @@ struct ChatView: View {
         // Sending always lands at the bottom.
         isAtBottom = true
         chatStore.send(text)
+    }
+}
+
+/// Row-top positions in the scroll coordinate space,
+/// keyed by message id (iOS 17 replacement for the
+/// iOS 18 scroll-target visibility API).
+private struct MessageTopKey: PreferenceKey {
+    static var defaultValue: [UUID: CGFloat] { [:] }
+
+    static func reduce(value: inout [UUID: CGFloat],
+                       nextValue: () -> [UUID: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
 
