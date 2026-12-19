@@ -113,6 +113,8 @@ targets:
       path: MozhiApp/Info.plist
       properties:
         CFBundleDisplayName: 莫栀
+        CFBundleShortVersionString: "0.4.10"
+        CFBundleVersion: "32"
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
