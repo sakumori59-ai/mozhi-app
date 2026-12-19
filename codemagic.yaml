@@ -1008,7 +1008,9 @@ workflows:
           cd .llama-src
           ./build-xcframework.sh ios-sim
           cd ..
-          SIM_FW=$(find .llama-src/build-apple -maxdepth 2 -path "*simulator*/llama.framework" | head -1)
+          SIM_FW=$(find .llama-src/build-apple -type d -name "llama.framework" -path "*simulator*" | head -1)
+          ls .llama-src/build-apple/llama.xcframework || true
+          if [ -z "$SIM_FW" ]; then echo "ERROR: simulator framework not found"; find .llama-src/build-apple -maxdepth 3 | head -30; exit 1; fi
           DEV_FW="Frameworks/llama.xcframework/ios-arm64/llama.framework"
           echo "simulator framework: $SIM_FW"
           echo "device framework: $DEV_FW"
@@ -1023,7 +1025,8 @@ workflows:
             cd .whisper-src
             ./build-xcframework.sh
             cd ..
-            WSIM_FW=$(find .whisper-src/build-apple -maxdepth 2 -path "*simulator*/whisper.framework" | head -1)
+            WSIM_FW=$(find .whisper-src/build-apple -type d -name "whisper.framework" -path "*simulator*" | head -1)
+            if [ -z "$WSIM_FW" ]; then echo "ERROR: whisper simulator framework not found"; find .whisper-src/build-apple -maxdepth 3 | head -30; exit 1; fi
             WDEV_FW="Frameworks/whisper.xcframework/ios-arm64/whisper.framework"
             rm -rf .whisper-merged.xcframework
             xcodebuild -create-xcframework -framework "$WDEV_FW" -framework "$WSIM_FW" -output .whisper-merged.xcframework
