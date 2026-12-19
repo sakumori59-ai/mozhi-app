@@ -153,12 +153,23 @@ final class ScreenshotTests: XCTestCase {
     /// launch, so a row exists; fall back to a
     /// coordinate tap on the first row area.
     private func openFirstConversation() {
+        let options = app.buttons["对话选项"]
         let greeting = app.buttons.matching(
             NSPredicate(format: "label CONTAINS %@", "宝宝")).firstMatch
         if greeting.waitForExistence(timeout: 5) {
             greeting.tap()
-            return
+            if options.waitForExistence(timeout: 4) { return }
         }
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.32)).tap()
+        // Row tap selected but did not push (seen
+        // on CI): fall back to creating a chat via
+        // the compose button, which always opens
+        // the chat page.
+        let compose = app.buttons["新对话"]
+        if compose.waitForExistence(timeout: 5) {
+            compose.tap()
+            if options.waitForExistence(timeout: 6) { return }
+        }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30)).tap()
+        _ = options.waitForExistence(timeout: 6)
     }
 }
