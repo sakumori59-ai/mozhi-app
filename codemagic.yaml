@@ -992,6 +992,45 @@ workflows:
         script: *download_xcframeworks
       - name: Generate Xcode project
         script: xcodegen generate
+      - name: Build llama simulator slice
+        script: |
+          set -euo pipefail
+          # Upstream llama.cpp release xcframeworks no longer ship an
+          # iOS Simulator slice (ggml-org/llama.cpp#27252), so build
+          # the simulator slice from source and merge it with the
+          # downloaded device slice.
+          if ls Frameworks/llama.xcframework | grep -q simulator; then
+            echo "llama.xcframework already has a simulator slice"
+            exit 0
+          fi
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp .llama-src
+          cd .llama-src
+          ./build-xcframework.sh ios-sim
+          cd ..
+          SIM_FW=$(find .llama-src/build-apple -maxdepth 2 -path "*simulator*/llama.framework" | head -1)
+          DEV_FW="Frameworks/llama.xcframework/ios-arm64/llama.framework"
+          echo "simulator framework: $SIM_FW"
+          echo "device framework: $DEV_FW"
+          rm -rf .llama-merged.xcframework
+          xcodebuild -create-xcframework -framework "$DEV_FW" -framework "$SIM_FW" -output .llama-merged.xcframework
+          rm -rf Frameworks/llama.xcframework
+          mv .llama-merged.xcframework Frameworks/llama.xcframework
+          ls Frameworks/llama.xcframework
+          if ! ls Frameworks/whisper.xcframework | grep -q simulator; then
+            echo "whisper.xcframework also lacks a simulator slice; building it too"
+            git clone --depth 1 https://github.com/ggml-org/whisper.cpp .whisper-src
+            cd .whisper-src
+            ./build-xcframework.sh
+            cd ..
+            WSIM_FW=$(find .whisper-src/build-apple -maxdepth 2 -path "*simulator*/whisper.framework" | head -1)
+            WDEV_FW="Frameworks/whisper.xcframework/ios-arm64/whisper.framework"
+            rm -rf .whisper-merged.xcframework
+            xcodebuild -create-xcframework -framework "$WDEV_FW" -framework "$WSIM_FW" -output .whisper-merged.xcframework
+            rm -rf Frameworks/whisper.xcframework
+            mv .whisper-merged.xcframework Frameworks/whisper.xcframework
+            ls Frameworks/whisper.xcframework
+          fi
       - name: Run screenshot UI tests
         script: |
           set -uo pipefail
