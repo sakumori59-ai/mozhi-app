@@ -11,8 +11,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.4.10"
-    CURRENT_PROJECT_VERSION: "32"
+    MARKETING_VERSION: "0.4.11"
+    CURRENT_PROJECT_VERSION: "33"
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only
     ENABLE_BITCODE: "NO"
 
@@ -67,8 +67,8 @@ targets:
         CFBundlePackageType: FMWK
         CFBundleIdentifier: com.mozhi.whisperbridge
         CFBundleName: WhisperBridge
-        CFBundleShortVersionString: "0.4.10"
-        CFBundleVersion: "32"
+        CFBundleShortVersionString: "0.4.11"
+        CFBundleVersion: "33"
         MinimumOSVersion: "17.0"
 
   MozhiApp:
@@ -113,8 +113,8 @@ targets:
       path: MozhiApp/Info.plist
       properties:
         CFBundleDisplayName: 莫栀
-        CFBundleShortVersionString: "0.4.10"
-        CFBundleVersion: "32"
+        CFBundleShortVersionString: "0.4.11"
+        CFBundleVersion: "33"
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -141,3 +141,40 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsArbitraryLoadsInWebContent: true
+
+  # Screenshot self-check (0.4.11): UI tests run
+  # on Codemagic's Mac simulator (workflow
+  # ios-screenshots) and export one PNG per
+  # screen, so layout regressions are caught
+  # against iuL's recordings without iuL
+  # installing a build first. The tests never
+  # touch the network — the server being
+  # unreachable in the simulator is expected
+  # and screenshotted as-is.
+  MozhiAppUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: MozhiAppUITests
+    dependencies:
+      - target: MozhiApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mozhi.app.uitests
+        TEST_TARGET_NAME: MozhiApp
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+
+schemes:
+  MozhiApp:
+    build:
+      targets:
+        MozhiApp: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - MozhiAppUITests
+    archive:
+      config: Release

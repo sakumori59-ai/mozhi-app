@@ -301,3 +301,46 @@ iuL 要看代码里五页签的真实样子。逐页签拿录屏帧（full-18/sy
 仍存差距：动态记录中断红点未接（状态核心无中断标记）；电脑页签无实时预览（待小电脑截图通道）；近期云端定时任务未同步到手机；批准记录只含手机本机决定；干活头像真图待补；视频无内嵌播放器。
 
 预览页：~/workspace/your_files/mozhi-status-tabs-preview.html（五页签深色 + 动态记录浅色，390×844，真实数据）。
+
+## 0.4.11 (33) — 装机截图验收修正轮 + 虚拟手机自检
+
+iuL 2026-12-19 18:41–18:42 装机截图指了四处，逐项根源与改法：
+
+### 1. 侧边菜单不能滑动、点一下就回去
+
+- 根源：ContentView 把点按关闭做成 `.overlay` 挂在已经 `.offset(x: 314)` 的 mainContent 上。overlay 的命中区按 mainContent 的布局框（整屏宽）算，不随 offset 走，于是那层 `Color.black.opacity(0.001)` 实际盖满整屏、压在菜单之上：菜单的 ScrollView 收不到滚动手势，任何点按都先命中关闭层。`.disabled(drawerOpen)` 也帮不上忙（它只禁 mainContent 自己的控件）。
+- 改法：删掉 overlay 与 disabled。关闭点按层改为独立视图，显式框定在右侧露出的 76pt 条带（`frame(width: 屏宽 − 314 − drawerDrag)` + `offset(x: 314 + drawerDrag)`），只盖露出的内容区，菜单区（左 314pt）不再被任何东西覆盖，ScrollView 正常滚动、行点击正常跳转。另加左滑关闭手势（菜单区与露出条带各一个 simultaneous DragGesture，横向位移占优才触发，不抢竖向滚动）。
+
+### 2. 重叠：状态页双圆圈、••• 菜单过大
+
+- 状态页 ✕/分享双圆圈根源：两个按钮放在系统 `.toolbar` 里，iuL 的 iOS 给工具栏按钮自动套一层玻璃圆底，与我们自画的 Ø48 圆底错位叠成双圈。改法：移出工具栏，改为页面内自定义 topBar（CircleIconButton Ø48 + ShareLink 同款单圆），`navigationBarHidden(true)`。
+- ••• 菜单根源：用的是系统 `Menu`，在他的 iOS 上渲染成近整宽大卡、行高过大、盖住气泡。改法：换自定义卡片 overlay：宽 260、圆角 24、行高 48、顶部「创建于 …」13pt 小字、锚在右上 ••• 钮正下方（顶栏下 4pt、右边距 16），点卡外关闭，动作与原来一致（回对话列表/重命名/置顶/归档/删除，删除红字）。
+
+### 3. 聊天页滑不出主界面
+
+- 根源：聊天页隐藏系统导航栏后没有任何返回手势，唯一的出口是 ••• 里的「回对话列表」；且抽屉「主聊天」只切 selection、不清导航栈，在对话里点主聊天仍停在对话里。
+- 改法：ContentView 给 mainContent 加左边缘手势（起点 x<28、横向拖动跟手、过 80pt 吸附打开，菜单推满露 76 与录屏一致）；抽屉「主聊天」与标签栏重复点「主聊天」都触发 popToRootRequest，ConversationListView 收到后 `path = []` 回列表。导航链路核对：列表行 Button → `open(id)` → `path=[id]` → navigationDestination → ChatView；新建对话（顶栏圆钮/抽屉新建）→ newConversation + path；抽屉旁聊行 → openConversationRequest → open。均通。
+- •••「回对话列表」保留作兜底。
+
+### 4. 底部标签栏压住输入框
+
+- 根源：ContentView 对内容组加了 `.safeAreaPadding(.bottom, 72)`，指望它把 ChatView 的输入框抬到标签栏上方；但 ChatView 是 NavigationStack 推入的页面，其 `safeAreaInset` 输入框只认推入页自己的安全区，祖先的 safeAreaPadding 没传进去。结果输入框贴着系统安全区底（底边距 8），标签栏（62 高、offset 13 下沉，顶边在安全区底上方 49pt）正好压在它身上，只露出胶囊上沿。
+- 改法：清距显式传递。ContentView 按键盘状态算 `bottomClearance`（键盘收起 57 = 标签栏顶边 49 + 间距 8；键盘弹起 0），经 ConversationListView 传给 ChatView，输入框 inset 底部加该 padding 并铺背景色。键盘弹起时标签栏下沉隐藏（offset 90 + 透明 + 不可点），输入框靠 safeAreaInset 自动贴键盘。内容组的 safeAreaPadding 改为同值 57/0，服务标签页与列表的滚动留白。
+
+### 顺带：顶栏胶囊状态字
+
+- `statusLineText` 失败态「服务器没连上 · 状态还没同步」把胶囊撑宽。新增展示层短句 `shortStatusLineText`（AvatarNameCapsule.swift 里的 DoorStateService 扩展，不动 DoorStateService 本体）：在线/空闲沿用原句（「服务器身体 · 门开着」），同步中「正在同步」，离线缓存「离线 · 本地缓存」，失败「服务器没连上」。顶栏胶囊、状态页名字下行、抽屉「门」副标题改用短句。胶囊加最大宽 240 + 尾部截断，双保险。
+
+### 虚拟手机自检（新增）
+
+- 新增 UI 测试 target `MozhiAppUITests`（project.yml，bundle.ui-testing，依赖 MozhiApp）与显式 scheme（MozhiApp scheme 的 test 目标指向它；archive 配置不变）。
+- 新增 `MozhiAppUITests/ScreenshotTests.swift`：启动 → 01 主聊天列表 → 点菜单钮 02 侧边菜单 → 菜单内上滑 03 滚动后 → 主聊天回列表 → 进对话 04 聊天页 → 05 ••• 菜单 → 点头像 06–10 状态页五页签 → 关闭 → 左边缘滑出 11 菜单 → 标签栏 12 动态 / 13 点子 / 14 目标 / 15 资源库。每张用 XCTAttachment（lifetime .keepAlways）导出。服务器连不上是预期内容，不依赖网络。
+- codemagic.yaml 新增工作流 `ios-screenshots`（mac_mini_m2，手动触发）：装 XcodeGen → 下载 XCFrameworks（复用既有锚点）→ xcodegen → 在 iPhone 16（镜像的 iOS 18 运行时，脚本用 simctl 解析具体 UDID）上 `xcodebuild test -only-testing:MozhiAppUITests` → `xcresulttool export attachments` 导出 PNG。Artifacts：`build/screenshots/**` + `build/TestResults.xcresult`。
+
+### 检查
+
+- 改动 Swift 文件括号配平全过；构造点引用手检（ConversationListView/ChatView/RootTabBar 各只有一个构造点，均已更新参数）。
+- DoorStateService/ServerEngine/ServerStore/PromptBuilder 未触碰（mtime 仍为 09:04–09:06）。
+- project.yml / codemagic.yaml 均通过 YAML 解析；版本号三处同步 0.4.11 (33)（MARKETING_VERSION、App info、WhisperBridge info）。
+- 本地无 Swift 工具链，未编译验证；UI 测试需 Codemagic 模拟器实跑确认（元素定位已按现有 accessibilityLabel 对齐：打开侧边菜单/对话选项/看莫栀的状态/关闭/五页签与标签名）。
+- 未推 GitHub、未触发构建，等 iuL 看报告点头。

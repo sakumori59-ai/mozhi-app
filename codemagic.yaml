@@ -973,3 +973,53 @@ workflows:
       - build-gui-auth.log
       - build/gui-login/failure.png
       - build/gui-login/gui-login.applescript
+
+  # Screenshot self-check (0.4.11): runs the
+  # MozhiAppUITests walk on an iPhone 16 /
+  # iOS 18 simulator and exports one PNG per
+  # screen, so layout can be diffed against
+  # iuL's recordings without him installing a
+  # build. Manual start only. The server is
+  # unreachable in the simulator by design.
+  ios-screenshots:
+    name: Simulator screenshots
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Download llama/whisper XCFrameworks
+        script: *download_xcframeworks
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Run screenshot UI tests
+        script: |
+          set -euo pipefail
+          # iPhone 16 on the image's iOS 18
+          # runtime: resolve the concrete
+          # simulator UDID so an 18.x point
+          # release difference cannot fail the
+          # destination match.
+          xcrun simctl list devices available | grep -i "iPhone 16" || true
+          SIM_UDID=$(xcrun simctl list devices available \
+            | grep "iPhone 16 (" | head -1 \
+            | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          echo "Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project MozhiApp.xcodeproj \
+            -scheme MozhiApp \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -only-testing:MozhiAppUITests \
+            -resultBundlePath build/TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Export screenshots
+        script: |
+          set -euo pipefail
+          mkdir -p build/screenshots
+          xcrun xcresulttool export attachments \
+            --path build/TestResults.xcresult \
+            --output-path build/screenshots
+          ls -lh build/screenshots
+    artifacts:
+      - build/screenshots/**
+      - build/TestResults.xcresult
