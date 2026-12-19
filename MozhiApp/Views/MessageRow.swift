@@ -20,6 +20,17 @@ struct MessageRow: View {
     @State private var showFile = false
     @State private var showGif = false
     @State private var showImageViewer = false
+    /// Bubble appear animation (0.4.5, iuL 录屏纠正）:
+    /// messages scale/fade in instead of popping.
+    /// Rows recycled by the lazy stack start visible
+    /// only when the message is older than a few
+    /// seconds, so scrolling history never replays
+    /// the animation.
+    @State private var appeared = false
+
+    private var isFreshMessage: Bool {
+        Date().timeIntervalSince(message.createdAt) < 3
+    }
 
     var body: some View {
         switch message.role {
@@ -68,6 +79,17 @@ struct MessageRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
+            .opacity(appeared ? 1 : 0)
+            .scaleEffect(appeared ? 1 : 0.94, anchor: .bottomLeading)
+            .onAppear {
+                if isFreshMessage {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        appeared = true
+                    }
+                } else {
+                    appeared = true
+                }
+            }
             .contextMenu {
                 Button {
                     UIPasteboard.general.string = message.text
@@ -155,6 +177,17 @@ struct MessageRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 3)
+            .opacity(appeared ? 1 : 0)
+            .scaleEffect(appeared ? 1 : 0.94, anchor: .bottomTrailing)
+            .onAppear {
+                if isFreshMessage {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        appeared = true
+                    }
+                } else {
+                    appeared = true
+                }
+            }
             .contextMenu {
                 Button {
                     UIPasteboard.general.string = message.text

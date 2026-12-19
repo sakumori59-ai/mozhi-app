@@ -13,6 +13,7 @@ import SwiftUI
 /// merge, day changes get a centered divider.
 struct ChatView: View {
     @EnvironmentObject private var chatStore: ChatStore
+    @EnvironmentObject private var doorState: DoorStateService
     @EnvironmentObject private var creationTools: CreationTools
     @EnvironmentObject private var reminderService: ReminderService
     @EnvironmentObject private var songLibrary: SongLibrary
@@ -187,10 +188,18 @@ struct ChatView: View {
                         MozhiAvatar(size: 26)
                     }
                     .accessibilityLabel("看莫栀的状态")
-                    Text(chatStore.conversations
-                        .first { $0.id == conversationID }?.title ?? "莫栀")
-                        .font(.headline)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(chatStore.conversations
+                            .first { $0.id == conversationID }?.title ?? "莫栀")
+                            .font(.headline)
+                            .lineLimit(1)
+                        // Status line (0.4.5): body/door/
+                        // server only, never mood.
+                        Text(doorState.statusLineText)
+                            .font(.caption2)
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
             }
         }
@@ -423,7 +432,9 @@ private struct MessageTopKey: PreferenceKey {
     }
 }
 
-/// Three pulsing dots — the 正在输入 indicator.
+/// Three bouncing dots in a grey capsule — the
+/// 思考中 indicator (iuL 2026-12-19 录屏纠正：
+/// 灰色胶囊里三个跳动的点，不是转圈）。
 private struct TypingDots: View {
     @EnvironmentObject private var theme: DayNightTheme
     @State private var phase = 0
@@ -434,15 +445,18 @@ private struct TypingDots: View {
                 Circle()
                     .fill(theme.secondaryText)
                     .frame(width: 7, height: 7)
-                    .opacity(phase == index ? 1 : 0.3)
-                    .scaleEffect(phase == index ? 1.15 : 0.85)
+                    .offset(y: phase == index ? -3 : 0)
+                    .opacity(phase == index ? 1 : 0.45)
             }
         }
-        .accessibilityLabel("莫栀正在输入")
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(theme.surface, in: Capsule())
+        .accessibilityLabel("莫栀正在思考")
         .task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 450_000_000)
-                withAnimation(.easeInOut(duration: 0.2)) {
+                try? await Task.sleep(nanoseconds: 320_000_000)
+                withAnimation(.easeInOut(duration: 0.18)) {
                     phase = (phase + 1) % 3
                 }
             }

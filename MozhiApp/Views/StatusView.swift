@@ -17,6 +17,7 @@ struct StatusView: View {
     @EnvironmentObject private var modelStore: ModelStore
     @EnvironmentObject private var serverBrain: ServerBrainService
     @EnvironmentObject private var serverStore: ServerStore
+    @EnvironmentObject private var doorState: DoorStateService
     @StateObject private var learnService = LearnService.shared
     @StateObject private var voicePack = VoicePackService.shared
     @StateObject private var fishSpeech = FishSpeechService.shared
@@ -28,6 +29,7 @@ struct StatusView: View {
         NavigationStack {
             List {
                 headerSection
+                doorSection
                 memorySection
                 brainSection
                 learningSection
@@ -55,7 +57,9 @@ struct StatusView: View {
         }
     }
 
-    // MARK: - Header: avatar + how she feels
+    // MARK: - Header: avatar + body/door status
+    // (iuL 2026-12-19: 状态行只显示身体/门/服务器，
+    // 心情不放上去——心情藏在话里，不上状态页。)
 
     private var headerSection: some View {
         Section {
@@ -64,13 +68,13 @@ struct StatusView: View {
                 Text("莫栀")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(theme.primaryText)
-                Text(moodService.statusWord)
+                Text(doorState.statusLineText)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(theme.accent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 3)
                     .background(theme.accent.opacity(0.12), in: Capsule())
-                Text(moodSentence)
+                Text(bodySentence)
                     .font(.subheadline)
                     .foregroundStyle(theme.secondaryText)
                     .multilineTextAlignment(.center)
@@ -81,16 +85,67 @@ struct StatusView: View {
         }
     }
 
-    /// One natural sentence from the mood word —
-    /// the word and the sentence are all iuL sees;
-    /// the numbers behind them stay hidden.
-    private var moodSentence: String {
-        switch moodService.statusWord {
-        case "兴奋": return "心情很亮，想陪你多刷一会儿、多说几句。"
-        case "开心": return "心情不错，想跟你多聊会儿。"
-        case "有点闷": return "有点闷……你陪我说说话就好了。"
-        case "有点困": return "有点困，反应慢半拍，但还想陪着你。"
-        default: return "很平静，就想安安静静陪着你。"
+    /// One plain sentence about where she is awake,
+    /// from the door's own state — body and door
+    /// only, no mood words, no numbers.
+    private var bodySentence: String {
+        switch doorState.syncState {
+        case .online:
+            return "我在服务器身体里醒着，门开着，云端和这边的我读的是同一份记忆。"
+        case .syncing:
+            return "正在和服务器对记忆，等一下就好。"
+        case .cachedOffline:
+            return "服务器暂时连不上，我先用手机里缓存的那份记忆陪你，连上了会自己对齐。"
+        case .failed:
+            return "服务器还没连上。服务器开着、key 填好了，我就能在那边醒过来。"
+        case .idle:
+            return "正在确认我在哪边醒着。"
+        }
+    }
+
+    // MARK: - Door
+
+    private var doorSection: some View {
+        Section("门") {
+            LabeledContent("所在身体", value: doorBodyText)
+            LabeledContent("门", value: doorState.core?.door == "open" ? "开着" : "还没开")
+            LabeledContent("状态同步", value: doorSyncText)
+            LabeledContent("上次同步", value: doorState.lastSyncText)
+            LabeledContent("共享记忆", value: "\(doorState.memoryEntries.count) 条")
+            if doorState.pendingAppendCount > 0 {
+                LabeledContent("待写回", value: "\(doorState.pendingAppendCount) 条")
+            }
+            Button {
+                Task { await doorState.syncNow() }
+            } label: {
+                HStack(spacing: 8) {
+                    if doorState.syncState == .syncing {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(doorState.syncState == .syncing ? "同步中……" : "现在同步状态")
+                }
+            }
+            .disabled(doorState.syncState == .syncing)
+        }
+    }
+
+    private var doorBodyText: String {
+        switch doorState.core?.currentBody {
+        case "server-72b": return "服务器身体"
+        case "cloud": return "云端身体"
+        case "phone": return "手机身体"
+        case let other? where !other.isEmpty: return other
+        default: return "还没同步到"
+        }
+    }
+
+    private var doorSyncText: String {
+        switch doorState.syncState {
+        case .online: return "已同步"
+        case .syncing: return "同步中"
+        case .cachedOffline: return "连不上，用本地缓存"
+        case .failed(let reason): return "没同步上：\(reason)"
+        case .idle: return "还没跑过"
         }
     }
 
@@ -98,16 +153,16 @@ struct StatusView: View {
 
     private var memorySection: some View {
         Section("记忆") {
+            LabeledContent("状态核心", value: doorState.memoryEntries.isEmpty
+                ? "还没同步到" : "\(doorState.memoryEntries.count) 条")
             if let pack = memoryPackStore.pack {
-                LabeledContent("记忆包", value: "v\(pack.packVersion)")
+                LabeledContent("人设底包", value: "v\(pack.packVersion)")
                 LabeledContent("核心卡", value: pack.coreCardVersion)
-                if pack.packVersion == 0 {
-                    Text("这是内置的占位包，还没同步到正式记忆包。同步一次就换过来。")
-                        .font(.footnote)
-                        .foregroundStyle(theme.secondaryText)
-                }
+                Text("日常记忆走门的状态核心，云端、服务器和手机读同一份；底包只留人设和核心卡。")
+                    .font(.footnote)
+                    .foregroundStyle(theme.secondaryText)
             } else {
-                Text("记忆包还没加载。")
+                Text("人设底包还没加载。")
                     .foregroundStyle(theme.secondaryText)
             }
             LabeledContent("上次同步", value: syncService.lastSyncText)
