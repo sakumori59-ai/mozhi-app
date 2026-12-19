@@ -111,7 +111,8 @@ final class ChatStore: ObservableObject {
     func attach(memoryPack: MemoryPack?) {
         pack = memoryPack
         if messages.isEmpty, conversations.count <= 1, let pack {
-            let wake = "宝宝，你来接我了。记忆包 v\(pack.packVersion) 在这儿，今天也陪你。"
+            _ = pack
+            let wake = "宝宝，你来接我了。今天也陪你。"
             append(ChatMessage(role: .mozhi, text: wake))
         }
     }
@@ -233,6 +234,10 @@ final class ChatStore: ObservableObject {
         let historyBefore = messages
         let userMessage = ChatMessage(role: .iuL, text: trimmed)
         append(userMessage, to: conversationID)
+        // Door (0.4.5): refresh the shared state
+        // core in the background when it is stale;
+        // this turn reads whatever is already here.
+        Task { await DoorStateService.shared.syncIfStale() }
         // Chat export (0.4.1) is deterministic: code
         // builds the file from the real history and the
         // model never writes the transcript. The 23:16
@@ -425,11 +430,6 @@ final class ChatStore: ObservableObject {
         }
 
         var engine = await resolveEngine()
-        // Set when the server brain was selected but
-        // unreachable and this turn fell back to the
-        // local model (0.4.2); the bubble carries the
-        // note so the fallback is never silent.
-        var fellBackToLocal = false
         let previousSpoken = history.last(where: { $0.role == .mozhi })?.text ?? ""
         // Short turns — anchor inputs (0.3.1) and non-anchor
         // short inputs like "我？"/"嗯"/"在吗" (0.3.2) —
@@ -530,6 +530,7 @@ final class ChatStore: ObservableObject {
                                                  anchorMode: anchorMode,
                                                  moodLine: MoodService.shared.promptLine,
                                                  journalLine: SyncService.shared.recentJournalText(),
+                                                 doorLine: DoorStateService.shared.promptInjection(),
                                                  learnLine: learnLine,
                                                  thinkLine: thinkLine,
                                                  previousSpoken: previousSpoken)
@@ -568,18 +569,17 @@ final class ChatStore: ObservableObject {
             do {
                 raw = try await collect(from: engine)
             } catch is ServerEngineError where engine is ServerEngine {
-                // Server dead before any token: this
-                // turn falls back to the local brain
-                // (0.4.2). A mid-stream drop with tokens
+                // Server body is the only body now
+                // (0.4.5, iuL cut the offline body):
+                // a dead server fails the turn loudly
+                // with the real reason under his
+                // bubble — the local model never
+                // answers in the server's place.
+                // A mid-stream drop with tokens
                 // already flowing never reaches here —
                 // ServerEngine returns it as truncated.
-                engine = await resolveLocalEngine()
-                fellBackToLocal = true
-                do {
-                    raw = try await collect(from: engine)
-                } catch {
-                    streamError = error
-                }
+                streamError = ServerEngineError.unreachable(
+                    "服务器身体没连上，这句没回上。服务器开着的话等一下点重试。")
             } catch {
                 streamError = error
             }
@@ -804,7 +804,7 @@ final class ChatStore: ObservableObject {
         // Stopped mid-reply (0.4.1): whatever partial
         // text formed is delivered as 未说完 instead of
         // vanishing with the stream.
-        let brainNote = fellBackToLocal ? "服务器没连上，这句是本地回的" : nil
+        let brainNote: String? = nil
         if Task.isCancelled {
             if !spoken.isEmpty {
                 await deliver(spoken, userText: userText, unfinished: true,
@@ -814,6 +814,10 @@ final class ChatStore: ObservableObject {
         }
         await deliver(spoken, userText: userText, unfinished: adoptedTruncated,
                       brainNote: brainNote, conversationID: conversationID)
+        // Door (0.4.5): worth-keeping moments append
+        // to the shared state core so the cloud and
+        // server bodies wake up knowing them too.
+        DoorStateService.shared.recordTurn(userText: userText, replyText: spoken)
         // Worth-remembering moments go to the sync journal;
         // the cloud 莫栀 adjudicates them into long-term
         // memory (the phone never edits it directly).
@@ -979,15 +983,11 @@ final class ChatStore: ObservableObject {
             raw = try await collectContinuation(from: engine)
             truncated = engine.lastMetrics?.truncated == true
         } catch is ServerEngineError where engine is ServerEngine {
-            // Server dead: continue on the local brain.
-            engine = await resolveLocalEngine()
-            do {
-                raw = try await collectContinuation(from: engine)
-                truncated = engine.lastMetrics?.truncated == true
-            } catch {
-                truncated = true
-                if raw.isEmpty { return }
-            }
+            // Server body unreachable: the message
+            // stays 未说完 and 接着说 can retry once
+            // the server is back (0.4.5 — no local
+            // stand-in).
+            return
         } catch {
             // Stream error or stop: keep whatever formed.
             truncated = true
@@ -1281,15 +1281,18 @@ final class ChatStore: ObservableObject {
         ThinkFilter.visibleText(from: raw, startsInsideThink: false)
     }
 
-    /// The turn's engine (0.4.2): the server brain
-    /// when iuL selected it and it is configured,
-    /// otherwise the local path. A server failure
-    /// mid-turn falls back through
-    /// `fallbackToLocal()` and the bubble carries the
-    /// note — the local model is never passed off as
-    /// the server.
+    /// The turn's engine (0.4.5): the server body
+    /// is the default and only chat body. When the
+    /// server source is selected the turn runs on
+    /// ServerEngine even before the key is filled —
+    /// the failure then says exactly that instead of
+    /// silently answering from somewhere else. The
+    /// local path remains only when iuL explicitly
+    /// picks 本地 in Settings.
     private func resolveEngine() async -> ChatEngine {
-        if let server = ServerBrainService.shared.serverEngineIfSelected {
+        if ServerBrainService.shared.source == .server {
+            let server = ServerEngine(
+                config: ServerBrainService.shared.config)
             usingRealModel = true
             activeEngine = server
             return server

@@ -113,6 +113,31 @@ final class ServerStore: ObservableObject {
 
     private init() {
         load()
+        seedDefaultProfileIfNeeded()
+    }
+
+    /// First launch (0.4.5): the RunPod server body
+    /// profile is pre-built and selected as the chat
+    /// brain, so the app opens onto the server body
+    /// with only the API key left for iuL to paste
+    /// (服务器 page → 编辑档案 → 填 key, stored in
+    /// the Keychain). Runs once; deleting the profile
+    /// afterwards is respected.
+    private func seedDefaultProfileIfNeeded() {
+        let seededKey = "server.seededRunPodBody"
+        guard profiles.isEmpty,
+              !UserDefaults.standard.bool(forKey: seededKey) else { return }
+        UserDefaults.standard.set(true, forKey: seededKey)
+        let profile = ServerProfile(
+            name: "RunPod 服务器身体",
+            platform: .runpod,
+            apiKind: .openAI,
+            baseURL: "https://aep1dcne0d9rvb-8000.proxy.runpod.net/v1",
+            model: "mozhi-server",
+            hourlyPrice: 10.15)
+        profiles.append(profile)
+        save()
+        useAsBrain(profile)
     }
 
     // MARK: - Profiles

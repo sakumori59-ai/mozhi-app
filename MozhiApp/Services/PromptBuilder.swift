@@ -1312,6 +1312,7 @@ enum PromptBuilder {
                            anchorMode: AnchorMode = .standard,
                            moodLine: String = "",
                            journalLine: String = "",
+                           doorLine: String = "",
                            learnLine: String = "",
                            thinkLine: String = "",
                            previousSpoken: String = "",
@@ -1334,6 +1335,14 @@ enum PromptBuilder {
         // still adjudicates them into long-term packs.
         if !journalLine.isEmpty {
             tail += turn(role: "system", content: "他让你记住的事（你在手机本地记下的，聊到相关的时候自然用上，别把清单复述出来）：\n\(journalLine)")
+        }
+        // Door state core (0.4.5): the shared live
+        // memory from the server replaces the memory
+        // pack's day-to-day facts. Tail-only, so a
+        // fresh sync never invalidates the cached
+        // prefix; empty until the first sync lands.
+        if !doorLine.isEmpty {
+            tail += turn(role: "system", content: doorLine)
         }
         for message in trimmedHistory(history) {
             let role = message.role == .iuL ? "user" : "assistant"
