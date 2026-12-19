@@ -39,6 +39,13 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     /// Cleared when the retry starts. Optional so
     /// older history lines still decode.
     var failed: Bool?
+    /// Tappable option card choices (0.4.7 replica:
+    /// 虚线框选项 + 选中双勾）. Optional so older
+    /// history lines still decode. The server can
+    /// also inline them in her text as
+    /// `[[选项: A|B|C]]`; MessageRow parses that
+    /// marker when this field is empty.
+    var options: [String]?
 
     var isUnfinished: Bool { unfinished == true }
     var isFailed: Bool { failed == true }
@@ -46,7 +53,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     init(role: MessageRole, text: String, imagePath: String? = nil,
          filePath: String? = nil, audioPath: String? = nil,
          unfinished: Bool? = nil, brainNote: String? = nil,
-         failed: Bool? = nil) {
+         failed: Bool? = nil, options: [String]? = nil) {
         self.id = UUID()
         self.role = role
         self.text = text
@@ -57,5 +64,6 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.unfinished = unfinished
         self.brainNote = brainNote
         self.failed = failed
+        self.options = options
     }
 }

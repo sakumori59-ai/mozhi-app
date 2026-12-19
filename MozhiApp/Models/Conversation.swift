@@ -26,9 +26,15 @@ struct Conversation: Identifiable, Codable, Equatable {
     /// the automatic first-message title then
     /// never overwrites it.
     var titleIsCustom: Bool?
+    /// Archived threads leave the main list and
+    /// sit in the side menu's 已归档 row (0.4.6,
+    /// Muse ••• menu). Optional so older indexes
+    /// still decode.
+    var archived: Bool?
 
     var unread: Int { unreadCount ?? 0 }
     var isPinned: Bool { pinned == true }
+    var isArchived: Bool { archived == true }
 
     init(title: String = "和莫栀") {
         self.id = UUID()
