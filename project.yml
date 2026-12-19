@@ -67,8 +67,8 @@ targets:
         CFBundlePackageType: FMWK
         CFBundleIdentifier: com.mozhi.whisperbridge
         CFBundleName: WhisperBridge
-        CFBundleShortVersionString: "$(MARKETING_VERSION)"
-        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "0.4.10"
+        CFBundleVersion: "32"
         MinimumOSVersion: "17.0"
 
   MozhiApp:
