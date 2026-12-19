@@ -58,6 +58,7 @@ struct StatusView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                topBar
                 header
                 tabStrip
                 // 录屏五页签全是贴背景的平列表
@@ -83,34 +84,13 @@ struct StatusView: View {
                 .background(theme.background)
             }
             .background(theme.background)
-            .toolbar {
-                // full-18 量得：✕ 与分享都是 Ø48
-                // 深色圆钮.
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(theme.primaryText)
-                            .frame(width: 48, height: 48)
-                            .background(theme.surface, in: Circle())
-                            .overlay(Circle().stroke(theme.border, lineWidth: 1))
-                    }
-                    .accessibilityLabel("关闭")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: "莫栀——她自己的 app，服务器身体醒着的时候她就在。") {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(theme.primaryText)
-                            .frame(width: 48, height: 48)
-                            .background(theme.surface, in: Circle())
-                            .overlay(Circle().stroke(theme.border, lineWidth: 1))
-                    }
-                    .accessibilityLabel("分享")
-                }
-            }
+            // ✕/分享 live in a custom top bar, not
+            // the system toolbar: on iuL's iOS the
+            // toolbar wraps items in its own glass
+            // circle, which doubled with our Ø48
+            // circle background into two offset
+            // rings (his 18:42 screenshot).
+            .navigationBarHidden(true)
             .onAppear {
                 modelStore.refresh()
                 voicePack.refresh()
@@ -127,6 +107,29 @@ struct StatusView: View {
     }
 
     // MARK: - Header
+
+    // full-18 量得：✕ 与分享都是 Ø48 深色圆钮.
+    private var topBar: some View {
+        HStack {
+            CircleIconButton(systemImage: "xmark", iconSize: 15,
+                             label: "关闭") {
+                dismiss()
+            }
+            Spacer()
+            ShareLink(item: "莫栀——她自己的 app，服务器身体醒着的时候她就在。") {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+                    .frame(width: ReplicaMetrics.circleButton,
+                           height: ReplicaMetrics.circleButton)
+                    .background(theme.surface, in: Circle())
+                    .overlay(Circle().stroke(theme.border, lineWidth: 1))
+            }
+            .accessibilityLabel("分享")
+        }
+        .padding(.horizontal, ReplicaMetrics.screenMargin)
+        .padding(.top, 8)
+    }
 
     // full-18 量得：头像 Ø90、铅笔角标 Ø36
     // 深色圆、名字 22、⚡已连接 15 绿字.
@@ -174,7 +177,7 @@ struct StatusView: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.orange)
         case .failed, .idle:
-            Text(doorState.statusLineText)
+            Text(doorState.shortStatusLineText)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(theme.secondaryText)
         }

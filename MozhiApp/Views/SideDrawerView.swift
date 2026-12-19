@@ -101,7 +101,7 @@ struct SideDrawerView: View {
         VStack(alignment: .leading, spacing: 2) {
             sectionLabel("莫栀的")
             drawerRow(icon: "door.left.hand.open", title: "门",
-                      subtitle: doorState.statusLineText) {
+                      subtitle: doorState.shortStatusLineText) {
                 onDestination(.status)
             }
             drawerRow(icon: "server.rack", title: "服务器",

@@ -25,6 +25,13 @@ struct ChatView: View {
     @Binding var browserInitialURL: String?
     /// Opens the side menu (0.4.6 shell).
     var onOpenDrawer: () -> Void = {}
+    /// Space kept under the composer for the
+    /// floating tab bar (0.4.11: the shell's
+    /// safeAreaPadding never reached this
+    /// pushed page's composer inset, so the
+    /// clearance rides in explicitly; 0 while
+    /// the keyboard is up).
+    var bottomClearance: CGFloat = 57
 
     @State private var showSearch = false
     @State private var showStatus = false
@@ -32,6 +39,7 @@ struct ChatView: View {
     @State private var renamingThread = false
     @State private var renameText = ""
     @State private var deletingThread = false
+    @State private var showThreadMenu = false
     /// How many of the newest messages are rendered;
     /// grows when iuL scrolls to the top.
     @State private var visibleCount = 60
@@ -52,45 +60,15 @@ struct ChatView: View {
         currentConversation?.title ?? "莫栀"
     }
 
-    /// ••• thread menu (iuL 录屏：日期头 +
-    /// 重命名/置顶/归档/删除）.
+    /// ••• thread menu button. 0.4.10 used a
+    /// system Menu; on iuL's phone it rendered
+    /// oversized, covering the bubbles (his
+    /// 18:42 screenshot). The card below is
+    /// custom, sized off the recordings.
     private var threadMenu: some View {
-        Menu {
-            if let conversation = currentConversation {
-                Text("创建于 \(conversation.createdAt.formatted(date: .abbreviated, time: .shortened))")
-                Divider()
-                Button {
-                    dismiss()
-                } label: {
-                    Label("回对话列表", systemImage: "chevron.left")
-                }
-                Button {
-                    renameText = conversation.titleIsCustom == true
-                        ? conversation.title : ""
-                    renamingThread = true
-                } label: {
-                    Label("重命名", systemImage: "pencil")
-                }
-                Button {
-                    chatStore.togglePin(conversation.id)
-                } label: {
-                    Label(conversation.isPinned ? "取消置顶" : "置顶",
-                          systemImage: conversation.isPinned ? "pin.slash" : "pin")
-                }
-                Button {
-                    chatStore.setArchived(conversation.id,
-                                          archived: !conversation.isArchived)
-                    dismiss()
-                } label: {
-                    Label(conversation.isArchived ? "取消归档" : "归档",
-                          systemImage: conversation.isArchived
-                              ? "tray.and.arrow.up" : "archivebox")
-                }
-                Button(role: .destructive) {
-                    deletingThread = true
-                } label: {
-                    Label("删除", systemImage: "trash")
-                }
+        Button {
+            withAnimation(.easeOut(duration: 0.18)) {
+                showThreadMenu.toggle()
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -102,6 +80,90 @@ struct ChatView: View {
                 .overlay(Circle().stroke(theme.border, lineWidth: 1))
         }
         .accessibilityLabel("对话选项")
+    }
+
+    /// ••• card (iuL 录屏：宽约 260、圆角 24、
+    /// 行高 48、顶部「创建于 …」小字）, anchored
+    /// under the ••• button at the top-trailing
+    /// corner. Tap anywhere else closes it.
+    @ViewBuilder
+    private var threadMenuOverlay: some View {
+        if showThreadMenu, let conversation = currentConversation {
+            ZStack(alignment: .topTrailing) {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeIn(duration: 0.15)) {
+                            showThreadMenu = false
+                        }
+                    }
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("创建于 \(conversation.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.secondaryText)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .padding(.bottom, 10)
+                    Divider()
+                    threadMenuRow(icon: "chevron.left", title: "回对话列表") {
+                        dismiss()
+                    }
+                    threadMenuRow(icon: "pencil", title: "重命名") {
+                        renameText = conversation.titleIsCustom == true
+                            ? conversation.title : ""
+                        renamingThread = true
+                    }
+                    threadMenuRow(icon: conversation.isPinned ? "pin.slash" : "pin",
+                                  title: conversation.isPinned ? "取消置顶" : "置顶") {
+                        chatStore.togglePin(conversation.id)
+                    }
+                    threadMenuRow(icon: conversation.isArchived
+                                  ? "tray.and.arrow.up" : "archivebox",
+                                  title: conversation.isArchived ? "取消归档" : "归档") {
+                        chatStore.setArchived(conversation.id,
+                                              archived: !conversation.isArchived)
+                        dismiss()
+                    }
+                    threadMenuRow(icon: "trash", title: "删除",
+                                  destructive: true) {
+                        deletingThread = true
+                    }
+                }
+                .frame(width: 260)
+                .background(theme.surface,
+                            in: RoundedRectangle(cornerRadius: 24))
+                .overlay(RoundedRectangle(cornerRadius: 24)
+                    .stroke(theme.border, lineWidth: 1))
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+                .padding(.top, 4)
+                .padding(.trailing, ReplicaMetrics.screenMargin)
+                .transition(.opacity.combined(
+                    with: .scale(scale: 0.95, anchor: .topTrailing)))
+            }
+        }
+    }
+
+    private func threadMenuRow(icon: String, title: String,
+                               destructive: Bool = false,
+                               action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.easeIn(duration: 0.15)) { showThreadMenu = false }
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 17))
+                    .frame(width: 26)
+                Text(title)
+                    .font(.system(size: 16))
+                Spacer()
+            }
+            .foregroundStyle(destructive ? Color.red : theme.primaryText)
+            .padding(.horizontal, 16)
+            .frame(height: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var visibleMessages: [ChatMessage] {
@@ -242,6 +304,10 @@ struct ChatView: View {
                         .padding(.bottom, 18)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
+
+                threadMenuOverlay
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .topTrailing)
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -261,6 +327,15 @@ struct ChatView: View {
                                  chatStore.sendFile(url: url, caption: caption)
                              })
             }
+            // Clearance for the floating tab bar
+            // (tab-bar top edge is 49pt above the
+            // safe-area bottom; composer keeps
+            // 8pt above it → 57). Drops to 0
+            // with the keyboard up, when the
+            // inset rides the keyboard instead.
+            .padding(.bottom, bottomClearance)
+            .background(theme.background)
+            .animation(.easeInOut(duration: 0.22), value: bottomClearance)
         }
         .background(theme.background)
         // Replica top bar (iuL 录屏 a-03 /

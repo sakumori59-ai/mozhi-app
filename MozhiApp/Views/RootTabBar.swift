@@ -47,13 +47,21 @@ struct RootTabBar: View {
     @EnvironmentObject private var theme: DayNightTheme
     @EnvironmentObject private var chatStore: ChatStore
     @Binding var selection: RootTab
+    /// Tapping the already-selected tab again
+    /// (chat: pop back to the conversation
+    /// list, 0.4.11).
+    var onReselect: (RootTab) -> Void = { _ in }
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(RootTab.allCases) { tab in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        selection = tab
+                    if selection == tab {
+                        onReselect(tab)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            selection = tab
+                        }
                     }
                 } label: {
                     ZStack(alignment: .topTrailing) {

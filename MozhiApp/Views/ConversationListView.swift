@@ -23,9 +23,16 @@ struct ConversationListView: View {
     /// Side-menu hand-offs from ContentView.
     @Binding var openConversationRequest: UUID?
     @Binding var newConversationRequest: Bool
+    /// 主聊天 hand-off (drawer row / tab-bar
+    /// reselect): pop back to this list.
+    @Binding var popToRootRequest: Bool
     /// Reports whether a thread is pushed, so the
     /// shell can hide the floating tab bar.
     @Binding var isChatOpen: Bool
+    /// Space the composer keeps above the
+    /// floating tab bar (0 while the keyboard
+    /// is up — the bar is hidden then).
+    var bottomClearance: CGFloat = 57
     @State private var path: [UUID] = []
     @State private var searchText = ""
     @State private var renaming: Conversation?
@@ -131,7 +138,13 @@ struct ConversationListView: View {
             .navigationDestination(for: UUID.self) { id in
                 ChatView(showBrowserPage: $showBrowserPage,
                          browserInitialURL: $browserInitialURL,
-                         onOpenDrawer: onOpenDrawer)
+                         onOpenDrawer: onOpenDrawer,
+                         bottomClearance: bottomClearance)
+            }
+            .onChange(of: popToRootRequest) { _, requested in
+                guard requested else { return }
+                popToRootRequest = false
+                path = []
             }
             .onChange(of: path) { _, newPath in
                 isChatOpen = !newPath.isEmpty

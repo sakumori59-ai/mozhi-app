@@ -120,10 +120,17 @@ struct AvatarNameCapsule: View {
                             .font(.system(size: 14))
                             .foregroundStyle(theme.secondaryText)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
                 .padding(.horizontal, 15)
+                // Capsule hugs its text but never
+                // past 240pt — a long status line
+                // truncates instead of stretching
+                // the pill across the bar (0.4.11,
+                // iuL 18:42 截图）.
                 .frame(minWidth: ReplicaMetrics.capsuleMinWidth,
+                       maxWidth: 240,
                        minHeight: capsuleHeight)
                 .background(theme.surface,
                             in: RoundedRectangle(cornerRadius: capsuleRadius))
@@ -169,7 +176,7 @@ struct ReplicaTopBar<Trailing: View>: View {
             AvatarNameCapsule(
                 name: "莫栀",
                 statusText: chatStore.isGenerating
-                    ? "努力工作中" : doorState.statusLineText,
+                    ? "努力工作中" : doorState.shortStatusLineText,
                 working: chatStore.isGenerating) {
                 onAvatarTap()
             }
@@ -178,6 +185,27 @@ struct ReplicaTopBar<Trailing: View>: View {
         .padding(.horizontal, ReplicaMetrics.screenMargin)
         .padding(.bottom, 6)
         .background(theme.background)
+    }
+}
+
+extension DoorStateService {
+    /// Short form of the status line for tight
+    /// spots (top-bar capsule, status-page
+    /// header): the full line's failed state
+    /// （「服务器没连上 · 状态还没同步」) stretched
+    /// the capsule in 0.4.10. Display-only —
+    /// DoorStateService itself is untouched.
+    var shortStatusLineText: String {
+        switch syncState {
+        case .online, .idle:
+            return statusLineText
+        case .syncing:
+            return "正在同步"
+        case .cachedOffline:
+            return "离线 · 本地缓存"
+        case .failed:
+            return "服务器没连上"
+        }
     }
 }
 
