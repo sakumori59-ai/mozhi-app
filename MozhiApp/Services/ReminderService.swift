@@ -172,12 +172,24 @@ final class ReminderService: NSObject, ObservableObject, ReminderTooling,
     }
 
     func confirmPendingReminder() {
+        if let pending = pendingReminder {
+            ApprovalLog.shared.record(
+                title: "她想给你设个提醒",
+                detail: "\(pending.whenText)「\(pending.text)」",
+                result: "已允许这项任务")
+        }
         let cont = pendingContinuation
         pendingContinuation = nil
         cont?.resume(returning: true)
     }
 
     func rejectPendingReminder() {
+        if let pending = pendingReminder {
+            ApprovalLog.shared.record(
+                title: "她想给你设个提醒",
+                detail: "\(pending.whenText)「\(pending.text)」",
+                result: "已拒绝")
+        }
         let cont = pendingContinuation
         pendingContinuation = nil
         cont?.resume(returning: false)

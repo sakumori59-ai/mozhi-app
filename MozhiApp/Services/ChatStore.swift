@@ -108,6 +108,20 @@ final class ChatStore: ObservableObject {
         append(ChatMessage(role: .system, text: text))
     }
 
+    /// Option-card demo (0.4.7): drops a her-message
+    /// carrying tappable options into the current
+    /// thread so iuL can see the dashed card and
+    /// the ✓✓ state without waiting for the server
+    /// to emit one. Real option cards arrive either
+    /// as ChatMessage.options or inline in her text
+    /// as `[[选项: A|B|C]]`.
+    func appendOptionsDemo() {
+        append(ChatMessage(
+            role: .mozhi,
+            text: "给你看个选项卡的样子：选一个，我照着走。",
+            options: ["先聊聊今天的事", "一起刷一会儿", "看看服务器身体"]))
+    }
+
     func attach(memoryPack: MemoryPack?) {
         pack = memoryPack
         if messages.isEmpty, conversations.count <= 1, let pack {
@@ -857,6 +871,19 @@ final class ChatStore: ObservableObject {
                            unfinished: unfinished ? true : nil,
                            brainNote: brainNote),
                to: conversationID)
+        // Her emoji reaction (0.4.6): when her reply
+        // itself carries one of the tray emojis, it
+        // also lands as her reaction on his message —
+        // her words stay the source, nothing invented.
+        if !userText.isEmpty,
+           let emoji = ReactionStore.trayEmojis.first(where: { spokenText.contains($0) }) {
+            let thread = conversationID == currentConversationID
+                ? messages : loadMessages(for: conversationID)
+            if let hisMessage = thread.last(where: { $0.role == .iuL }) {
+                ReactionStore.shared.setReaction(emoji, by: .mozhi,
+                                                 on: hisMessage.id)
+            }
+        }
         if openConversationID == conversationID {
             speechOutput.speak(spokenText)
         }
@@ -1558,6 +1585,15 @@ final class ChatStore: ObservableObject {
         guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[index].pinned = !conversations[index].isPinned
         sortConversations()
+        saveConversationIndex()
+    }
+
+    /// Archive / unarchive (0.4.6, Muse ••• menu):
+    /// archived threads leave the main list; the
+    /// side menu's 已归档 row brings them back.
+    func setArchived(_ id: UUID, archived: Bool) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        conversations[index].archived = archived
         saveConversationIndex()
     }
 

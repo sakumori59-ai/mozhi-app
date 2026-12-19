@@ -160,12 +160,24 @@ final class CreationTools: ObservableObject, CreationTooling {
 
     /// Confirmation UI callbacks (idempotent: first answer wins).
     func confirmPendingWrite() {
+        if let pending = pendingWrite {
+            ApprovalLog.shared.record(
+                title: pending.isEdit ? "她想改文件" : "她想写个文件",
+                detail: "「\(pending.name)」",
+                result: "已允许这项任务")
+        }
         let cont = pendingContinuation
         pendingContinuation = nil
         cont?.resume(returning: true)
     }
 
     func rejectPendingWrite() {
+        if let pending = pendingWrite {
+            ApprovalLog.shared.record(
+                title: pending.isEdit ? "她想改文件" : "她想写个文件",
+                detail: "「\(pending.name)」",
+                result: "已拒绝")
+        }
         let cont = pendingContinuation
         pendingContinuation = nil
         cont?.resume(returning: false)
