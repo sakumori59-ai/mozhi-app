@@ -8,6 +8,7 @@ import SwiftUI
 /// runner whose sheet exports for blind judging.
 struct ServerView: View {
     @EnvironmentObject private var theme: DayNightTheme
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var store = ServerStore.shared
     @StateObject private var brain = ServerBrainService.shared
     @State private var editingProfile: ServerProfile?
@@ -38,6 +39,13 @@ struct ServerView: View {
             }
             .navigationTitle("服务器")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                // 0.4.6: presented from the side menu
+                // as a sheet, so it needs a way out.
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
             .sheet(isPresented: $showNewProfile) {
                 ServerProfileEditor(profile: ServerProfile()) { saved in
                     store.addProfile(saved)

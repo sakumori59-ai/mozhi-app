@@ -1,4 +1,5 @@
 import SwiftUI
+import Photos
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
@@ -15,6 +16,9 @@ import UniformTypeIdentifiers
 struct ComposerView: View {
     @EnvironmentObject private var theme: DayNightTheme
     @Binding var draft: String
+    /// Placeholder names the thread (iuL 录屏：
+    /// 「在<对话名>中发消息」).
+    var conversationTitle: String = "和莫栀"
     let isGenerating: Bool
     let onSend: () -> Void
     let onStop: () -> Void
@@ -25,13 +29,18 @@ struct ComposerView: View {
     @StateObject private var speechInput = SpeechInputService()
     @State private var draftBeforeRecording = ""
     @State private var photoItem: PhotosPickerItem?
+    @State private var videoItem: PhotosPickerItem?
     @State private var pendingImage: UIImage?
     @State private var pendingFileURL: URL?
     @State private var showAttachPanel = false
     @State private var showPhotoPicker = false
+    @State private var showVideoPicker = false
     @State private var showCamera = false
     @State private var showFileImporter = false
     @State private var holdStartedAt: Date?
+    /// Recent-media thumbnails for the attach panel
+    /// top row (iuL 录屏附件菜单）.
+    @State private var recentThumbs: [UIImage] = []
 
     var body: some View {
         VStack(spacing: 6) {
@@ -47,40 +56,58 @@ struct ComposerView: View {
             if pendingImage != nil || pendingFileURL != nil {
                 attachmentPreview
             }
-            HStack(alignment: .bottom, spacing: 8) {
+            // full-06 / a-03 量得：一条胶囊包住
+            // + / 输入 / 麦克风 / 发送，高 47、
+            // 圆角 23.5、左右边距 16；+ 和麦克
+            // 风在胶囊内，无独立圆底.
+            HStack(alignment: .bottom, spacing: 6) {
                 plusButton
 
-                TextField("和莫栀说话", text: $draft, axis: .vertical)
+                TextField("在\(conversationTitle)中发消息", text: $draft, axis: .vertical)
+                    .font(.system(size: 17))
                     .lineLimit(1...6)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(theme.surface, in: RoundedRectangle(cornerRadius: 20))
-                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(theme.border, lineWidth: 1))
+                    .padding(.vertical, 12)
                     .submitLabel(.send)
                     .onSubmit { if canSend { send() } }
 
                 micButton
 
                 if isGenerating {
+                    // Replica: blue square stop while
+                    // generating (a-03 量得 Ø32).
                     Button(action: onStop) {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.red)
+                        ZStack {
+                            Circle().fill(theme.museBlue)
+                                .frame(width: 32, height: 32)
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(.white)
+                                .frame(width: 12, height: 12)
+                        }
                     }
+                    .padding(.bottom, 7)
                     .accessibilityLabel("停止生成")
-                } else {
+                } else if canSend {
+                    // Replica: the blue send arrow
+                    // appears once there is text.
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(canSend ? theme.accent : theme.secondaryText)
+                            .font(.system(size: 32))
+                            .foregroundStyle(theme.museBlue)
                     }
-                    .disabled(!canSend)
+                    .padding(.bottom, 7)
                     .accessibilityLabel("发送")
                 }
             }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 47)
+            .background(theme.surface,
+                        in: RoundedRectangle(cornerRadius: 23.5))
+            .overlay(RoundedRectangle(cornerRadius: 23.5)
+                .stroke(theme.border, lineWidth: 1))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
         .background(theme.background)
         .sheet(isPresented: $showAttachPanel) {
             attachPanel
@@ -88,6 +115,23 @@ struct ComposerView: View {
         }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: $photoItem, matching: .images)
+        .photosPicker(isPresented: $showVideoPicker,
+                      selection: $videoItem, matching: .videos)
+        .onChange(of: videoItem) { _, item in
+            guard let item else { return }
+            Task {
+                // Videos ride the file path for now;
+                // the row renders a play card.
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    let url = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("video-\(UUID().uuidString.prefix(8)).mov")
+                    try? data.write(to: url)
+                    pendingFileURL = url
+                    pendingImage = nil
+                }
+                videoItem = nil
+            }
+        }
         .sheet(isPresented: $showCamera) {
             CameraPicker { image in
                 if let image {
@@ -123,48 +167,82 @@ struct ComposerView: View {
         }
     }
 
-    /// The 「+」 key: opens the attachment panel.
+    /// The 「+」 key inside the pill (full-06
+    /// 量得：18pt 素图标，无圆底）: opens the
+    /// attachment panel.
     private var plusButton: some View {
         Button {
             showAttachPanel = true
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 18, weight: .regular))
                 .foregroundStyle(theme.primaryText)
-                .frame(width: 36, height: 36)
-                .background(theme.surface, in: Circle())
-                .overlay(Circle().stroke(theme.border, lineWidth: 1))
+                .frame(width: 30, height: 30)
         }
+        .padding(.bottom, 8)
         .accessibilityLabel("添加附件")
     }
 
-    /// Muse-style attachment panel: camera, photo
-    /// library, files, voice dictation, web search.
-    /// Drawing and the browser are tabs now, not here.
+    /// Replica attachment panel (iuL 录屏）: a top
+    /// row of recent-media thumbnails, then 相机 /
+    /// 添加照片 / 添加视频 / 添加文件. Voice
+    /// dictation and web search stay as extra rows
+    /// below — functional entries, not replica loss.
     private var attachPanel: some View {
         NavigationStack {
             List {
-                if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                    panelRow("拍照", icon: "camera") {
-                        showAttachPanel = false
-                        showCamera = true
+                if !recentThumbs.isEmpty {
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Array(recentThumbs.enumerated()),
+                                        id: \.offset) { _, thumb in
+                                    Image(uiImage: thumb)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 64, height: 64)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        .onTapGesture {
+                                            pendingImage = thumb
+                                            pendingFileURL = nil
+                                            showAttachPanel = false
+                                        }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .listRowInsets(EdgeInsets())
                     }
                 }
-                panelRow("相册图片", icon: "photo") {
-                    showAttachPanel = false
-                    showPhotoPicker = true
+                Section {
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        panelRow("相机", icon: "camera") {
+                            showAttachPanel = false
+                            showCamera = true
+                        }
+                    }
+                    panelRow("添加照片", icon: "photo") {
+                        showAttachPanel = false
+                        showPhotoPicker = true
+                    }
+                    panelRow("添加视频", icon: "video") {
+                        showAttachPanel = false
+                        showVideoPicker = true
+                    }
+                    panelRow("添加文件", icon: "doc") {
+                        showAttachPanel = false
+                        showFileImporter = true
+                    }
                 }
-                panelRow("文件", icon: "doc") {
-                    showAttachPanel = false
-                    showFileImporter = true
-                }
-                panelRow("语音输入", icon: "mic") {
-                    showAttachPanel = false
-                    startDictation()
-                }
-                panelRow("联网搜索", icon: "magnifyingglass") {
-                    showAttachPanel = false
-                    onSearchTap()
+                Section {
+                    panelRow("语音输入", icon: "mic") {
+                        showAttachPanel = false
+                        startDictation()
+                    }
+                    panelRow("联网搜索", icon: "magnifyingglass") {
+                        showAttachPanel = false
+                        onSearchTap()
+                    }
                 }
             }
             .listStyle(.plain)
@@ -173,6 +251,42 @@ struct ComposerView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("取消") { showAttachPanel = false }
+                }
+            }
+            .onAppear { loadRecentThumbs() }
+        }
+    }
+
+    /// Last eight library images as thumbnails.
+    /// Read-only, thumbnail size only; denied photo
+    /// access simply leaves the row hidden.
+    private func loadRecentThumbs() {
+        guard recentThumbs.isEmpty else { return }
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+            guard status == .authorized || status == .limited else { return }
+            let options = PHFetchOptions()
+            options.sortDescriptors = [
+                NSSortDescriptor(key: "creationDate", ascending: false)
+            ]
+            options.fetchLimit = 8
+            let assets = PHAsset.fetchAssets(with: .image, options: options)
+            let manager = PHImageManager.default()
+            let requestOptions = PHImageRequestOptions()
+            requestOptions.isSynchronous = false
+            requestOptions.deliveryMode = .fastFormat
+            var thumbs: [UIImage] = []
+            assets.enumerateObjects { asset, _, _ in
+                manager.requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 160, height: 160),
+                    contentMode: .aspectFill,
+                    options: requestOptions) { image, _ in
+                    if let image {
+                        DispatchQueue.main.async {
+                            thumbs.append(image)
+                            recentThumbs = thumbs
+                        }
+                    }
                 }
             }
         }
@@ -208,9 +322,10 @@ struct ComposerView: View {
     /// longer dictation.
     private var micButton: some View {
         Image(systemName: speechInput.isRecording ? "mic.fill" : "mic")
-            .font(.system(size: 18))
-            .foregroundStyle(speechInput.isRecording ? .red : theme.accent)
-            .frame(width: 36, height: 36)
+            .font(.system(size: 20))
+            .foregroundStyle(speechInput.isRecording ? .red : theme.secondaryText)
+            .frame(width: 30, height: 30)
+            .padding(.bottom, 8)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)

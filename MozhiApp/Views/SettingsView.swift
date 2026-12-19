@@ -167,6 +167,7 @@ struct SettingsView: View {
 
     private var settingsForm: some View {
         Form {
+            ReplicaSettingsSection()
             chatSection
             memorySection
             syncSection
@@ -185,7 +186,6 @@ struct SettingsView: View {
             remindersSection
             songsSection
             visionSection
-            appearanceSection
         }
     }
 
@@ -680,18 +680,6 @@ struct SettingsView: View {
             Button("删除", role: .destructive) {
                 confirmDeleteVision = file
             }
-        }
-    }
-
-    private var appearanceSection: some View {
-        Section("外观") {
-            Toggle("跟随系统深色/浅色", isOn: $theme.followSystem)
-            LabeledContent("当前", value: theme.isDay ? "浅色" : "深色")
-            Text(theme.followSystem
-                 ? "跟手机系统走，系统切深色她就切深色。"
-                 : "按时间昼夜切换：06:30–18:30 浅色，其余深色，和电脑版同一套时段。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
     }
 

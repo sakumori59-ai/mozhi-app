@@ -19,12 +19,19 @@ struct ChatView: View {
     @EnvironmentObject private var songLibrary: SongLibrary
     @EnvironmentObject private var coverService: CoverService
     @EnvironmentObject private var theme: DayNightTheme
+    @Environment(\.dismiss) private var dismiss
     @Binding var showBrowserPage: Bool
     /// URL a tapped search/citation link asks the browser to open.
     @Binding var browserInitialURL: String?
+    /// Opens the side menu (0.4.6 shell).
+    var onOpenDrawer: () -> Void = {}
 
     @State private var showSearch = false
     @State private var showStatus = false
+    @State private var showCopiedToast = false
+    @State private var renamingThread = false
+    @State private var renameText = ""
+    @State private var deletingThread = false
     /// How many of the newest messages are rendered;
     /// grows when iuL scrolls to the top.
     @State private var visibleCount = 60
@@ -36,6 +43,66 @@ struct ChatView: View {
     @State private var lastReportedAnchor: UUID?
 
     private var conversationID: UUID? { chatStore.currentConversationID }
+
+    private var currentConversation: Conversation? {
+        chatStore.conversations.first { $0.id == conversationID }
+    }
+
+    private var currentTitle: String {
+        currentConversation?.title ?? "莫栀"
+    }
+
+    /// ••• thread menu (iuL 录屏：日期头 +
+    /// 重命名/置顶/归档/删除）.
+    private var threadMenu: some View {
+        Menu {
+            if let conversation = currentConversation {
+                Text("创建于 \(conversation.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                Divider()
+                Button {
+                    dismiss()
+                } label: {
+                    Label("回对话列表", systemImage: "chevron.left")
+                }
+                Button {
+                    renameText = conversation.titleIsCustom == true
+                        ? conversation.title : ""
+                    renamingThread = true
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+                Button {
+                    chatStore.togglePin(conversation.id)
+                } label: {
+                    Label(conversation.isPinned ? "取消置顶" : "置顶",
+                          systemImage: conversation.isPinned ? "pin.slash" : "pin")
+                }
+                Button {
+                    chatStore.setArchived(conversation.id,
+                                          archived: !conversation.isArchived)
+                    dismiss()
+                } label: {
+                    Label(conversation.isArchived ? "取消归档" : "归档",
+                          systemImage: conversation.isArchived
+                              ? "tray.and.arrow.up" : "archivebox")
+                }
+                Button(role: .destructive) {
+                    deletingThread = true
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .frame(width: ReplicaMetrics.circleButton,
+                       height: ReplicaMetrics.circleButton)
+                .background(theme.surface, in: Circle())
+                .overlay(Circle().stroke(theme.border, lineWidth: 1))
+        }
+        .accessibilityLabel("对话选项")
+    }
 
     private var visibleMessages: [ChatMessage] {
         Array(chatStore.messages.suffix(visibleCount))
@@ -61,11 +128,22 @@ struct ChatView: View {
                         }
                         ForEach(Array(visibleMessages.enumerated()),
                                 id: \.element.id) { index, message in
-                            if showsDateDivider(at: index) {
-                                dateDivider(for: message.createdAt)
+                            if showsTimestamp(at: index) {
+                                timestampSeparator(for: message.createdAt)
                             }
                             MessageRow(message: message,
-                                       showsTime: showsTime(at: index))
+                                       
+                                       onCopied: {
+                                           withAnimation(.easeOut(duration: 0.15)) {
+                                               showCopiedToast = true
+                                           }
+                                           DispatchQueue.main.asyncAfter(
+                                               deadline: .now() + 1.4) {
+                                               withAnimation(.easeIn(duration: 0.2)) {
+                                                   showCopiedToast = false
+                                               }
+                                           }
+                                       })
                                 .id(message.id)
                                 .background(
                                     GeometryReader { geo in
@@ -138,26 +216,38 @@ struct ChatView: View {
                 }
 
                 if !isAtBottom {
+                    // Replica: blue circular
+                    // back-to-bottom button (iuL 录屏）.
                     Button {
                         scrollToBottom(proxy)
                     } label: {
-                        Label("回到底部", systemImage: "arrow.down.circle.fill")
-                            .font(.footnote.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(theme.surface, in: Capsule())
-                            .overlay(Capsule().stroke(theme.border, lineWidth: 1))
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(theme.museBlue, in: Circle())
+                            .shadow(color: .black.opacity(0.2), radius: 5, y: 2)
                     }
-                    .foregroundStyle(theme.accent)
+                    .accessibilityLabel("回到底部")
                     .padding(.bottom, 10)
-                    .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                }
+
+                if showCopiedToast {
+                    Text("已复制到剪贴板")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .padding(.bottom, 18)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
         }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 0) {
-                Divider().overlay(theme.border)
                 ComposerView(draft: draftBinding,
+                             conversationTitle: currentTitle,
                              isGenerating: chatStore.isGenerating,
                              onSend: send,
                              onStop: { chatStore.stopGenerating() },
@@ -173,35 +263,43 @@ struct ChatView: View {
             }
         }
         .background(theme.background)
-        .toolbar {
-            // Muse-style top bar: back (system) +
-            // small avatar and the conversation title.
-            // Files live in 创作， read-aloud in
-            // Settings and her messages' long-press.
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 8) {
-                    // 0.4.4: tapping her avatar opens
-                    // the status page.
-                    Button {
-                        showStatus = true
-                    } label: {
-                        MozhiAvatar(size: 26)
-                    }
-                    .accessibilityLabel("看莫栀的状态")
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(chatStore.conversations
-                            .first { $0.id == conversationID }?.title ?? "莫栀")
-                            .font(.headline)
-                            .lineLimit(1)
-                        // Status line (0.4.5): body/door/
-                        // server only, never mood.
-                        Text(doorState.statusLineText)
-                            .font(.caption2)
-                            .foregroundStyle(theme.secondaryText)
-                            .lineLimit(1)
-                    }
+        // Replica top bar (iuL 录屏 a-03 /
+        // full-16, 0.4.9 量尺）: the Ø60 avatar
+        // capsule header is 86–108pt tall — a
+        // system toolbar cannot hold it, so the
+        // bar is a custom top inset and the
+        // navigation bar stays hidden. The
+        // capsule carries her name, not the
+        // thread title; the title lives in the
+        // ••• menu and the conversation list.
+        .navigationBarHidden(true)
+        .safeAreaInset(edge: .top) {
+            ReplicaTopBar(onOpenDrawer: onOpenDrawer,
+                          onAvatarTap: { showStatus = true }) {
+                threadMenu
+            }
+        }
+        .alert("重命名", isPresented: $renamingThread) {
+            TextField("对话名字（空着恢复自动标题）", text: $renameText)
+            Button("取消", role: .cancel) {}
+            Button("好") {
+                if let conversationID {
+                    chatStore.renameConversation(conversationID, title: renameText)
                 }
             }
+        }
+        .confirmationDialog("删掉这个对话？",
+                            isPresented: $deletingThread,
+                            titleVisibility: .visible) {
+            Button("删掉", role: .destructive) {
+                if let conversationID {
+                    chatStore.deleteConversation(conversationID)
+                }
+                dismiss()
+            }
+            Button("算了", role: .cancel) {}
+        } message: {
+            Text("「\(currentTitle)」的聊天记录会一起删掉，找不回来。")
         }
         // Citation links open in her browser, not Safari.
         .environment(\.openURL, OpenURLAction { url in
@@ -230,7 +328,12 @@ struct ChatView: View {
                   })
         }
         .sheet(isPresented: $showStatus) {
-            StatusView()
+            StatusView(onOpenBrowser: {
+                showStatus = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    showBrowserPage = true
+                }
+            })
         }
         .sheet(isPresented: $showSearch) {
             SearchView { url in
@@ -327,46 +430,40 @@ struct ChatView: View {
 
     // MARK: - Time grouping
 
-    private func showsDateDivider(at index: Int) -> Bool {
+    /// Centered timestamp separators (iuL 录屏
+    /// full-06: plain grey 13pt 「12月12日
+    /// 02:53」, no pill): shown at a day change
+    /// or after a ≥15-minute gap.
+    private func showsTimestamp(at index: Int) -> Bool {
         let messages = visibleMessages
         guard index < messages.count else { return false }
         if index == 0 { return true }
-        return !Calendar.current.isDate(messages[index].createdAt,
-                                        inSameDayAs: messages[index - 1].createdAt)
-    }
-
-    private func showsTime(at index: Int) -> Bool {
-        let messages = visibleMessages
-        guard index < messages.count else { return true }
-        if index == 0 { return true }
-        let minute: (Date) -> Int = {
-            Int($0.timeIntervalSince1970 / 60)
+        let previous = messages[index - 1].createdAt
+        let current = messages[index].createdAt
+        if !Calendar.current.isDate(current, inSameDayAs: previous) {
+            return true
         }
-        return minute(messages[index].createdAt)
-            != minute(messages[index - 1].createdAt)
+        return current.timeIntervalSince(previous) >= 15 * 60
     }
 
-    private func dateDivider(for date: Date) -> some View {
+    private func timestampSeparator(for date: Date) -> some View {
         let calendar = Calendar.current
         let label: String
         if calendar.isDateInToday(date) {
-            label = "今天"
+            label = "今天 " + date.formatted(date: .omitted, time: .shortened)
         } else if calendar.isDateInYesterday(date) {
-            label = "昨天"
+            label = "昨天 " + date.formatted(date: .omitted, time: .shortened)
         } else {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "zh_CN")
-            formatter.dateFormat = "M月d日 EEEE"
+            formatter.dateFormat = "M月d日 HH:mm"
             label = formatter.string(from: date)
         }
         return Text(label)
-            .font(.caption2.weight(.medium))
+            .font(.system(size: 13))
             .foregroundStyle(theme.secondaryText)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3)
-            .background(theme.surface, in: Capsule())
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
+            .padding(.vertical, 10)
     }
 
     // MARK: - Generating indicator
@@ -377,38 +474,45 @@ struct ChatView: View {
     /// in. Think content is never shown.
     @ViewBuilder
     private var generatingRow: some View {
+        // a-03 量得：思考胶囊贴左缘 16pt，
+        // 旁边没有头像.
         if chatStore.streamingText.isEmpty {
-            HStack(alignment: .top, spacing: 8) {
-                MozhiAvatar(size: 28)
+            HStack {
                 TypingDots()
-                    .padding(.top, 8)
                 Spacer()
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
         } else {
-            HStack(alignment: .top, spacing: 8) {
-                MozhiAvatar(size: 28)
+            HStack {
                 Text(chatStore.streamingText)
-                    .font(.body)
+                    .font(.system(size: 17))
+                    .lineSpacing(5)
                     .foregroundStyle(theme.primaryText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .background(theme.herBubble,
+                                in: RoundedRectangle(cornerRadius: 24))
+                    .frame(maxWidth: 344, alignment: .leading)
+                Spacer(minLength: 30)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
         }
     }
 
     private func statusRow(text: String) -> some View {
-        HStack(spacing: 6) {
-            ProgressView().controlSize(.small)
+        HStack {
             Text(text)
-                .font(.footnote)
+                .font(.system(size: 15))
                 .foregroundStyle(theme.secondaryText)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(theme.herBubble, in: Capsule())
             Spacer()
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.vertical, 5)
     }
 
     private func send() {
@@ -440,18 +544,19 @@ private struct TypingDots: View {
     @State private var phase = 0
 
     var body: some View {
-        HStack(spacing: 4) {
+        // a-03 量得：胶囊 64×40，点 Ø8.
+        HStack(spacing: 5) {
             ForEach(0..<3, id: \.self) { index in
                 Circle()
                     .fill(theme.secondaryText)
-                    .frame(width: 7, height: 7)
+                    .frame(width: 8, height: 8)
                     .offset(y: phase == index ? -3 : 0)
                     .opacity(phase == index ? 1 : 0.45)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(theme.surface, in: Capsule())
+        .padding(.horizontal, 15)
+        .padding(.vertical, 16)
+        .background(theme.herBubble, in: Capsule())
         .accessibilityLabel("莫栀正在思考")
         .task {
             while !Task.isCancelled {
