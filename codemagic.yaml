@@ -994,17 +994,29 @@ workflows:
         script: xcodegen generate
       - name: Run screenshot UI tests
         script: |
-          set -euo pipefail
-          # iPhone 16 on the image's iOS 18
-          # runtime: resolve the concrete
-          # simulator UDID so an 18.x point
-          # release difference cannot fail the
-          # destination match.
-          xcrun simctl list devices available | grep -i "iPhone 16" || true
-          SIM_UDID=$(xcrun simctl list devices available \
-            | grep "iPhone 16 (" | head -1 \
-            | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          set -uo pipefail
+          echo "=== available simulators ==="
+          xcrun simctl list devices available || true
+          echo "=== runtimes ==="
+          xcrun simctl list runtimes || true
+          SIM_UDID=$(xcrun simctl list devices available 2>/dev/null | grep "iPhone 16 (" | head -1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/' || true)
+          if [ -z "$SIM_UDID" ]; then
+            SIM_UDID=$(xcrun simctl list devices available 2>/dev/null | grep -E "iPhone [0-9]+ \(" | head -1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/' || true)
+          fi
+          if [ -z "$SIM_UDID" ]; then
+            echo "No iPhone simulator found; creating one"
+            RUNTIME=$(xcrun simctl list runtimes 2>/dev/null | grep -E "iOS 1[89]" | tail -1 | sed -E 's/.*(com\.apple\.CoreSimulator\.SimRuntime\.[A-Za-z0-9.-]+).*/\1/' || true)
+            echo "Runtime: $RUNTIME"
+            SIM_UDID=$(xcrun simctl create "MozhiShot" "iPhone 16" "$RUNTIME" || true)
+          fi
           echo "Simulator UDID: $SIM_UDID"
+          if [ -z "$SIM_UDID" ]; then
+            echo "ERROR: could not resolve a simulator"
+            exit 1
+          fi
+          xcrun simctl boot "$SIM_UDID" || true
+          mkdir -p build
+          set -e
           xcodebuild test \
             -project MozhiApp.xcodeproj \
             -scheme MozhiApp \
