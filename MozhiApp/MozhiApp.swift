@@ -18,6 +18,7 @@ struct MozhiApp: App {
     @StateObject private var theme = DayNightTheme()
     @StateObject private var serverBrain = ServerBrainService.shared
     @StateObject private var serverStore = ServerStore.shared
+    @StateObject private var doorState = DoorStateService.shared
 
     var body: some Scene {
         WindowGroup {
@@ -38,6 +39,7 @@ struct MozhiApp: App {
                 .environmentObject(theme)
                 .environmentObject(serverBrain)
                 .environmentObject(serverStore)
+                .environmentObject(doorState)
                 .preferredColorScheme(theme.colorScheme)
                 .onAppear {
                     memoryPackStore.loadBundledPack()
@@ -45,6 +47,10 @@ struct MozhiApp: App {
                     reminderService.start()
                     syncService.configure(packStore: memoryPackStore)
                     syncService.syncOnLaunch()
+                    // Door (0.4.5): pull the shared
+                    // state core at launch; chat uses
+                    // the cache until it lands.
+                    Task { await doorState.syncNow() }
                     chatStore.warmupAndGreet()
                 }
                 .onChange(of: memoryPackStore.pack) { _, newPack in
