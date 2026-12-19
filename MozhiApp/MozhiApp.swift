@@ -1,4 +1,100 @@
 import SwiftUI
+import LocalAuthentication
+
+extension Notification.Name {
+    /// Posted when iuL shakes the phone
+    /// （摇晃手机来报告问题）.
+    static let mozhiShakeToReport =
+        Notification.Name("mozhi.shakeToReport")
+}
+
+extension UIWindow {
+    open override func motionEnded(_ motion: UIEvent.EventSubtype,
+                                   with event: UIEvent?) {
+        super.motionEnded(motion, with: event)
+        if motion == .motionShake {
+            NotificationCenter.default.post(
+                name: .mozhiShakeToReport, object: nil)
+        }
+    }
+}
+
+/// 应用锁 gate (0.4.8): when 设置 → 应用锁 is
+/// on, coming back to the app asks for Face ID
+/// (device passcode as fallback) before her
+/// chats show. Off by default; JustForMe keeps
+/// its own lock either way.
+struct AppLockGate: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("settings.appLockFaceID") private var faceID = false
+    @State private var locked = false
+    @State private var authenticating = false
+
+    var body: some View {
+        Group {
+            if faceID && locked {
+                lockScreen
+            } else {
+                Color.clear
+            }
+        }
+        .onAppear {
+            if faceID { locked = true }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background, faceID {
+                locked = true
+            }
+            if phase == .active, faceID, locked {
+                authenticate()
+            }
+        }
+        .onChange(of: faceID) { _, enabled in
+            if !enabled { locked = false }
+        }
+    }
+
+    private var lockScreen: some View {
+        ZStack {
+            Color(.systemBackground).ignoresSafeArea()
+            VStack(spacing: 14) {
+                MozhiAvatar(size: 72)
+                Text("莫栀")
+                    .font(.title3.weight(.semibold))
+                Text("过了面容 ID 就能进。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("解锁") { authenticate() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(authenticating)
+            }
+            .padding(24)
+        }
+    }
+
+    private func authenticate() {
+        guard !authenticating else { return }
+        authenticating = true
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(
+            .deviceOwnerAuthentication, error: &error) else {
+            // No passcode/biometrics on the device:
+            // nothing to unlock against, let him in.
+            locked = false
+            authenticating = false
+            return
+        }
+        context.evaluatePolicy(
+            .deviceOwnerAuthentication,
+            localizedReason: "打开莫栀") { success, _ in
+            DispatchQueue.main.async {
+                authenticating = false
+                if success { locked = false }
+            }
+        }
+    }
+}
 
 @main
 struct MozhiApp: App {
@@ -22,7 +118,10 @@ struct MozhiApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ZStack {
+                ContentView()
+                AppLockGate()
+            }
                 .environmentObject(chatStore)
                 .environmentObject(memoryPackStore)
                 .environmentObject(modelStore)
